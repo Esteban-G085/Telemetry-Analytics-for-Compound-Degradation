@@ -10,9 +10,10 @@ de Welch de la ventana.
 reprocesarlo en batch) con el esquema del proyecto y las columnas extra
 ``packetId``, ``grip_*`` y ``degradacion``.
 
-🐴: se quitaron el Kalman por rueda y el ``_verdad.csv``: con una sola serie
-agregada basta para el estado y el osciloscopio de la GUI. El pico sí se
-calibra con P95 y se reinicia al cambiar de stint (B1).
+🐴: se quitó el ``_verdad.csv``: la verdad se recalcula en batch desde el CSV
+crudo. El pico se calibra con P95 y se reinicia por stint (B1); el Kalman es
+incremental, con ``R`` ampliado para la vuelta en curso y predicción por rueda
+(B4/B5).
 """
 
 from __future__ import annotations
@@ -70,6 +71,20 @@ class MotorVivo:
         self.anticipacion = int(v.get("anticipacion_vueltas", 3))
         self.nperseg = int(cfg["features"]["welch_nperseg"])
 
+        # B4/B5: el Kalman se mantiene incremental; solo se avanza un paso cuando
+        # se cierra una vuelta. El estado de la vuelta en curso se deriva en cada
+        # consulta sin tocar el estado confirmado.
+        kc = cfg["modelo"]["kalman"]
+        self._kal = KalmanDegradacion(
+            float(kc["q_nivel"]), float(kc["q_pendiente"]), float(kc["r"]),
+            monotono=bool(kc.get("monotono", True)),
+        )
+        self._z = float(cfg["evaluacion"]["z"])
+        self._r_parcial_factor = max(1.0, float(v.get("r_vuelta_parcial_factor", 4.0)))
+        self._filtro: dict | None = None
+        self._filtro_ruedas: dict[str, dict | None] = {w: None for w in RUEDAS}
+        self._n_filtrados = 0
+
         self._lock = threading.Lock()
         self.n = 0
         self.ultimo: dict | None = None
@@ -82,8 +97,12 @@ class MotorVivo:
         self._modo = "none"
         self.lap: int | None = None
         self._por_vuelta: dict[int, float] = {}
+        self._por_vuelta_rueda: dict[str, dict[int, float]] = {w: {} for w in RUEDAS}
+        self._n_por_vuelta: dict[int, int] = {}
         self._suma = 0.0
         self._cuenta = 0
+        self._suma_rueda: dict[str, float] = {w: 0.0 for w in RUEDAS}
+        self._cuenta_rueda: dict[str, int] = {w: 0 for w in RUEDAS}
         bus.suscribir(self._on_muestra)
 
     # --- consumo ---
@@ -95,17 +114,30 @@ class MotorVivo:
             lap = int(lap) if lap is not None else None
             if lap is not None and self.lap is not None and lap != self.lap:
                 if lap < self.lap:
-                    # Nueva sesión: se limpia la historia y la calibración del pico.
-                    self._por_vuelta = {}
-                    self._suma = 0.0
-                    self._cuenta = 0
-                    self._reiniciar_pico(lap)
+                    # Nueva sesión: historia, filtros y calibración del pico.
+                    self._reiniciar_historia(lap)
                 else:
-                    self._detectar_neumaticos(lap)
+                    # primero se cierra la vuelta; el reinicio por neumáticos
+                    # posteriores no debe volver a ingestar esa vuelta vieja.
                     self._cerrar_vuelta(self.lap)
+                    self._detectar_neumaticos(lap)
                 self._grip_vuelta.clear()
             self.lap = lap
             self._actualizar_degradacion(m)
+
+    def _reiniciar_historia(self, lap: int | None) -> None:
+        """Limpia la serie de vueltas y el Kalman al cambiar de stint."""
+        self._por_vuelta = {}
+        self._por_vuelta_rueda = {w: {} for w in RUEDAS}
+        self._n_por_vuelta = {}
+        self._suma = 0.0
+        self._cuenta = 0
+        self._suma_rueda = {w: 0.0 for w in RUEDAS}
+        self._cuenta_rueda = {w: 0 for w in RUEDAS}
+        self._filtro = None
+        self._filtro_ruedas = {w: None for w in RUEDAS}
+        self._n_filtrados = 0
+        self._reiniciar_pico(lap)
 
     def _reiniciar_pico(self, lap: int | None) -> None:
         """Arranca una calibración nueva (nueva sesión o neumáticos nuevos)."""
@@ -114,6 +146,19 @@ class MotorVivo:
         self._lap_calibracion = lap
         self._grip_calibracion.clear()
         self._grip_vuelta.clear()
+
+    def _paso_filtro(self, estado: dict | None, obs: float, r: float | None = None) -> dict:
+        """Avanza el Kalman una vuelta sin mutar el estado recibido."""
+        if estado is None:
+            x = np.array([float(obs), 0.0])
+            P = np.diag([1.0, 1e-4])
+            nivel_prev = None
+        else:
+            x = estado["x"].copy()
+            P = estado["P"].copy()
+            nivel_prev = estado["nivel_prev"]
+        x, P = self._kal.paso(x, P, float(obs), r=r, nivel_prev=nivel_prev)
+        return {"x": x, "P": P, "nivel_prev": float(x[0])}
 
     def _detectar_neumaticos(self, lap: int) -> None:
         """Reinicia el pico si la vuelta cerrada muestra un grip mucho mayor.
@@ -130,7 +175,8 @@ class MotorVivo:
             return
         mediana = float(np.median(np.fromiter(self._grip_vuelta, dtype=float)))
         if mediana > self.pico * (1.0 + PICO_SUBIDA_NEUMATICOS):
-            self._reiniciar_pico(lap)
+            # Neumáticos nuevos: la degradación previa ya no es comparable.
+            self._reiniciar_historia(lap)
 
     def _pico_robusto(self) -> float:
         if not self._grip_calibracion:
@@ -187,18 +233,35 @@ class MotorVivo:
             for w in RUEDAS:
                 self.deg_actual[w] = valor
 
-        media = float(np.mean([v for v in self.deg_actual.values() if v == v])) if any(
-            v == v for v in self.deg_actual.values()
-        ) else None
+        finitas = []
+        for w in RUEDAS:
+            v = self.deg_actual[w]
+            if v == v:
+                finitas.append(float(v))
+                self._suma_rueda[w] += float(v)
+                self._cuenta_rueda[w] += 1
+        media = float(np.mean(finitas)) if finitas else None
         if media is not None:
             self._suma += media
             self._cuenta += 1
 
     def _cerrar_vuelta(self, lap: int) -> None:
+        lap = int(lap)
         if self._cuenta > 0:
-            self._por_vuelta[int(lap)] = self._suma / self._cuenta
+            self._por_vuelta[lap] = self._suma / self._cuenta
+            self._n_por_vuelta[lap] = self._cuenta
+            self._filtro = self._paso_filtro(self._filtro, self._por_vuelta[lap])
+            self._n_filtrados += 1
+            for w in RUEDAS:
+                if self._cuenta_rueda[w] > 0:
+                    self._por_vuelta_rueda[w][lap] = self._suma_rueda[w] / self._cuenta_rueda[w]
+                    self._filtro_ruedas[w] = self._paso_filtro(
+                        self._filtro_ruedas[w], self._por_vuelta_rueda[w][lap]
+                    )
         self._suma = 0.0
         self._cuenta = 0
+        self._suma_rueda = {w: 0.0 for w in RUEDAS}
+        self._cuenta_rueda = {w: 0 for w in RUEDAS}
 
     # --- estado ---
     def estado(self) -> dict:
@@ -293,9 +356,32 @@ class MotorVivo:
             "psd_db": [round(float(10.0 * np.log10(max(v, 1e-20))), 3) for v in psd],
         }
 
+    def _r_vuelta_parcial(self, cuenta: int, n_por_vuelta: dict[int, int]) -> float:
+        """R de la vuelta en curso: R al cerrarse, hasta factor·R al empezar."""
+        referencia = float(np.median(list(n_por_vuelta.values()))) if n_por_vuelta else 0.0
+        fraccion = min(1.0, cuenta / referencia) if referencia > 0 else 0.0
+        r = float(self._kal.R[0, 0])
+        return r * (1.0 + (self._r_parcial_factor - 1.0) * (1.0 - fraccion))
+
+    def _estado_con_parcial(self, estado: dict, obs: float | None, r: float) -> dict:
+        if obs is None:
+            return estado
+        # `_paso_filtro` copia x/P: la predicción no contamina el estado confirmado.
+        return self._paso_filtro(estado, obs, r=r)
+
     def _predecir(self) -> dict:
         with self._lock:
             serie = dict(self._por_vuelta)
+            por_rueda = {w: dict(self._por_vuelta_rueda[w]) for w in RUEDAS}
+            n_por_vuelta = dict(self._n_por_vuelta)
+            estado = self._filtro
+            estados_rueda = dict(self._filtro_ruedas)
+            n_filtrados = self._n_filtrados
+            cuenta = self._cuenta
+            suma = self._suma
+            cuenta_rueda = dict(self._cuenta_rueda)
+            suma_rueda = dict(self._suma_rueda)
+
         laps = sorted(serie)
         obs = [serie[l] for l in laps]
         salida = {
@@ -305,22 +391,46 @@ class MotorVivo:
             "banda_inf": [],
             "banda_sup": [],
             "laps_pred": [],
+            "por_rueda": {
+                w: {"media": [], "banda_inf": [], "banda_sup": []} for w in RUEDAS
+            },
         }
-        if len(obs) < 2:
+        if n_filtrados < 2 or estado is None:
             return salida
-        kc = self.cfg["modelo"]["kalman"]
-        kal = KalmanDegradacion(
-            float(kc["q_nivel"]), float(kc["q_pendiente"]), float(kc["r"]),
-            monotono=bool(kc.get("monotono", True)),
+
+        r_parcial = self._r_vuelta_parcial(cuenta, n_por_vuelta)
+        parcial = suma / cuenta if cuenta > 0 else None
+        medias, var = self._kal.predecir(
+            self._estado_con_parcial(estado, parcial, r_parcial), self.anticipacion
         )
-        res = kal.filtrar(obs)
-        medias, var = kal.predecir(res, self.anticipacion)
-        z = float(self.cfg["evaluacion"]["z"])
         desv = np.sqrt(np.maximum(var, 0.0))
         salida["laps_pred"] = [laps[-1] + i + 1 for i in range(self.anticipacion)]
         salida["media"] = [round(float(v), 4) for v in medias]
-        salida["banda_inf"] = [round(float(v - z * d), 4) for v, d in zip(medias, desv)]
-        salida["banda_sup"] = [round(float(v + z * d), 4) for v, d in zip(medias, desv)]
+        salida["banda_inf"] = [
+            round(float(v - self._z * d), 4) for v, d in zip(medias, desv)
+        ]
+        salida["banda_sup"] = [
+            round(float(v + self._z * d), 4) for v, d in zip(medias, desv)
+        ]
+
+        for w in RUEDAS:
+            ew = estados_rueda[w]
+            if ew is None or len(por_rueda[w]) < 2:
+                continue
+            pw = suma_rueda[w] / cuenta_rueda[w] if cuenta_rueda[w] > 0 else None
+            mw, vw = self._kal.predecir(
+                self._estado_con_parcial(ew, pw, r_parcial), self.anticipacion
+            )
+            dw = np.sqrt(np.maximum(vw, 0.0))
+            salida["por_rueda"][w] = {
+                "media": [round(float(v), 4) for v in mw],
+                "banda_inf": [
+                    round(float(v - self._z * d), 4) for v, d in zip(mw, dw)
+                ],
+                "banda_sup": [
+                    round(float(v + self._z * d), 4) for v, d in zip(mw, dw)
+                ],
+            }
         return salida
 
 

@@ -142,12 +142,10 @@ prueba que los diagnósticos de la captura llegan al estado expuesto por la API.
   aclara que Ridge no interviene en vivo (A4). El plan 1 ya describe F3 con
   `tyreWear` (A7) y `ritmo_hz` queda documentado como interruptor (A8).
 
-### Sigue pendiente tras la Fase 3
+### Sigue pendiente tras la Fase 4
 
-- **B4/B5:** Kalman por rueda, `R` ampliado en la vuelta parcial y filtro
-  incremental. `_predecir` vuelve a filtrar la serie completa en cada
-  `estado()`, aunque `KalmanDegradacion` ya expone `paso`.
-- **C:** validación con datos reales de AC. No se sustituye por más simulación.
+- **C:** validación con datos reales de AC. El usuario la ejecuta al final, con
+  todas las mejoras cerradas; no se sustituye por más simulación.
 
 ### Contratos y compatibilidad
 
@@ -196,3 +194,27 @@ suite completa (200 de la Fase 2 más 4 pruebas nuevas). `compileall` y
 Los valores de degradación en vivo difieren de los de la Fase 2; esa diferencia
 es el efecto esperado de la corrección. `docs/revision_telemetry_analytics.md`
 mantiene el detalle casilla por casilla y `docs/plan_etapa3.md` la decisión D6.
+
+---
+
+## Fase 4: Kalman en vivo incremental y por rueda (B4/B5)
+
+Cierra las mejoras de código del roadmap. No se toca el Kalman **batch** ni sus
+métricas: `KalmanDegradacion.paso` ya existía y aquí solo se usa desde el motor.
+
+- El filtro avanza **un paso por vuelta cerrada**; `estado()` ya no refiltra la
+  serie completa. Con los mismos datos, `x` y `P` coinciden con
+  `KalmanDegradacion.filtrar` (prueba de regresión).
+- Hay un filtro por cada rueda además del agregado. `prediccion.por_rueda` añade
+  media y bandas por rueda como **claves nuevas**; `media`, `banda_inf`,
+  `banda_sup` y `laps_pred` conservan su forma y significado.
+- La vuelta en curso entra como observación derivada con `R` ampliado según su
+  fracción: `R` al cerrarse y hasta `factor·R` al empezar
+  (`vivo.r_vuelta_parcial_factor = 4.0`). Se aplica sobre una copia del estado,
+  así que consultar `estado()` dos veces no acumula esa vuelta.
+- Cambiar de stint (vuelta atrás) o detectar neumáticos nuevos limpia también la
+  serie, los filtros y la predicción: la degradación vieja no se arrastra.
+
+Verificación: `22 passed` en `tests/test_motor_vivo.py` y `210 passed` en la
+suite completa (204 de la Fase 3 más 6 pruebas nuevas). Resto de mejoras
+pendiente: solo **C**, validación con datos reales, a cargo del usuario.

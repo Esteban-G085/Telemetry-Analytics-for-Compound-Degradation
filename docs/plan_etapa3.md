@@ -139,10 +139,12 @@ un CSV a ritmo real (o a máxima velocidad en tests) por el mismo
   (`(pico P95 − grip)/pico`, con la media de las cuatro ruedas) o desde la
   columna `degradacion` inyectada en modo seco, y proyecta esa media con
   `KalmanDegradacion` las próximas `vivo.anticipacion_vueltas` vueltas. Sin grip y
-  sin columna inyectada la degradación queda en `NaN` (modo `none`, D11). No hay
-  predicción por rueda ni `R` ampliado para la vuelta parcial (B4 pendiente), y
-  `_predecir` vuelve a filtrar la serie completa en cada `estado()` (B5
-  pendiente, aunque `KalmanDegradacion` ya expone `paso`). Si la vuelta retrocede
+  sin columna inyectada la degradación queda en `NaN` (modo `none`, D11). El
+  Kalman avanza un paso al cerrar cada vuelta y `estado()` solo proyecta desde
+  ese estado, sin refiltrar la serie (B5). Hay filtro por rueda y agregado:
+  `prediccion.por_rueda` expone media y bandas por rueda (B4), y la vuelta en
+  curso se inyecta sobre una copia con `R` ampliado según su fracción
+  (`vivo.r_vuelta_parcial_factor`). Si la vuelta retrocede
   (nueva sesión) se reinicia el *stint* en vez de sobrescribir la historia (B10) y
   el Welch en vivo interpola los huecos internos en lugar de concatenar muestras
   separadas (B9). El pico se calibra con el P95 de las primeras 5 vueltas del
@@ -167,8 +169,8 @@ un CSV a ritmo real (o a máxima velocidad en tests) por el mismo
 - **Osciloscopio** en tiempo real sobre `/api/vivo/stream`, con cursor y
   navegación de la ventana.
 - El estado muestra la degradación por rueda y su media agregada junto al modo
-  (`verdad` o `none`); la predicción con Kalman es agregada. No hay semáforo por
-  rueda ni proyección final por rueda (B4 pendiente).
+  (`verdad` o `none`); la predicción agregada se conserva y `prediccion.por_rueda`
+  añade la proyección por rueda (B4). La GUI no tiene semáforo visual por rueda.
 - **Predicción** de las próximas vueltas sobre la media, con la banda de
   incertidumbre de Kalman.
 
@@ -230,7 +232,7 @@ El servidor empuja `{tipo:"vivo", …}` cada ~100 ms; el cliente puede pedir
 - [x] El WebSocket emite tramas `tipo:"vivo"` con ventana, degradación y predicción.
 - [x] `python -m telemetria` levanta el backend integrado y abre la GUI nativa
       PySide6 (no hay frontend compilado ni navegador).
-- [x] Suite completa en verde (**204 tests** de Python).
+- [x] Suite completa en verde (**210 tests** de Python).
 - [x] Tests de humo de la GUI (**43 tests**, `offscreen`) y extras de la Etapa 2
       §3.2 (dispersión/correlación) y §3.5 (fallo de sensores) cerrados.
 - [ ] Validación visual fluida con ventanas largas (requiere la GUI con pantalla
@@ -273,14 +275,14 @@ El servidor empuja `{tipo:"vivo", …}` cada ~100 ms; el cliente puede pedir
    `limpieza.preprocesar` (test `test_captura_cruda_reprocesable_en_batch`). Esto
    cierra además la hipótesis **D4**: la captura es cruda, así que el batch aplica
    **un solo filtro** (ya no el −6 dB del doble filtrado).
-10. **B5/B9/B10 (avance parcial).** `KalmanDegradacion` expone `paso`, pero
-    `MotorVivo._predecir` todavía refiltra la serie completa en cada `estado()`:
-    el filtro **incremental**, la predicción por rueda y el `R` ampliado en la
-    vuelta parcial (B4/B5) siguen pendientes. Sí están `bus.ultimas` con `islice`
-    (B5), el Welch en vivo con interpolación de huecos internos (B9) y el
-    reinicio del *stint* al retroceder la vuelta (B10). El pico robusto (B1) sí
-    quedó implementado en Fase 3: P95 congelado y recalibrado por cambio de
-    neumáticos inferido de la mediana de grip.
+10. **B4/B5/B9/B10 (resueltos).** `KalmanDegradacion.paso` se usa de forma
+    incremental al cerrar cada vuelta: `estado()` ya no refiltra la serie y
+    coincide con `filtrar` sobre las vueltas cerradas. `prediccion.por_rueda`
+    separa la rueda degradada y la vuelta parcial entra con `R` ampliado sobre
+    una copia del estado. También están `bus.ultimas` con `islice` (B5), el Welch
+    en vivo con interpolación de huecos internos (B9) y el reinicio del *stint*
+    al retroceder la vuelta (B10). El pico robusto (B1) se cerró en Fase 3: P95
+    congelado y recalibrado por cambio de neumáticos inferido de la mediana.
 
 ## 8. Fuera de alcance (Etapa 4)
 

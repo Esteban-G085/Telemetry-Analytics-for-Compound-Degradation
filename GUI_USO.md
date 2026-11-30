@@ -266,7 +266,7 @@ usaba (`/stint`, dispersión y correlación).
 .venv\Scripts\python.exe -B -m pytest -q -p no:cacheprovider
 ```
 
-**204 tests** en total, de los cuales **43** son de humo de la GUI en modo
+**210 tests** en total, de los cuales **43** son de humo de la GUI en modo
 `offscreen`. Comprueban que arranca sin sesión, que se refresca al cargar una,
 que las 7 pestañas tienen ayuda visible, que los selectores usan nombres
 amables y ocultan las columnas de contexto, y que el comparador de Replay

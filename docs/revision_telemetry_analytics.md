@@ -42,7 +42,7 @@ cambiaron.
 
 ## B. Errores y riesgos de diseño
 
-> En cada apartado, la nota *Estado* describe la situación actual tras la Fase 3; la
+> En cada apartado, la nota *Estado* describe la situación actual tras la Fase 4; la
 > lista de debajo reproduce el diagnóstico original y está redactada en su
 > tiempo verbal.
 
@@ -68,20 +68,18 @@ ambos junto a `errores_subs`, y la pestaña En vivo los muestra. Pruebas:
 
 ### Prioridad media
 
-**B4. Kalman sobre la media de las cuatro ruedas.** *Sigue pendiente.* El
-estado y la predicción siguen siendo agregados; no hay Kalman por rueda ni `R`
-ampliado para la vuelta parcial.
-- Una rueda que se degrada más queda enmascarada.
-- La vuelta en curso entra como observación con el mismo `R` que una vuelta completa, aunque es una media parcial y ruidosa al inicio de la vuelta.
-- El filtro se recalcula desde cero en cada llamada a `estado()`.
+**B4. Predicción solo agregada.** *Resuelto en Fase 4.* Hay un filtro por rueda
+y otro agregado. `prediccion.por_rueda` añade media y bandas por rueda sin tocar
+las claves existentes, y la vuelta en curso entra como observación derivada con
+`R` ampliado según su fracción (de `R` al cerrarse hasta `factor·R` al empezar;
+`vivo.r_vuelta_parcial_factor = 4.0`). La copia del estado evita que esa
+observación parcial contamine las vueltas confirmadas.
 
-**B5. `estado()` es costoso (~10 Hz).** *Avance parcial.* `bus.ultimas` ya usa
-`islice` en lugar de copiar el deque completo, pero `estado()` sigue
-reconstruyendo el `DataFrame` y `_predecir` vuelve a filtrar la serie completa
-en cada llamada. El Kalman incremental sigue pendiente.
-- Reconstruye un `DataFrame` de 600 filas, ejecuta Welch, recalcula features y vuelve a filtrar el Kalman.
-- `bus.ultimas(n)` copia el deque completo (hasta 12 000 dicts) antes de recortar.
-- Sugerencia: `islice` sobre las últimas `n` muestras y un Kalman incremental.
+**B5. `estado()` es costoso (~10 Hz).** *Resuelto en el Kalman (Fase 4).*
+`bus.ultimas` ya usaba `islice`; ahora `_predecir` no refiltra la serie: cada
+vuelta cerrada avanza un solo `KalmanDegradacion.paso` y `estado()` solo proyecta
+desde ese estado. Las features y el Welch siguen calculándose bajo demanda
+porque son la ventana pedida, no un histórico.
 
 **B6. `iniciar()` crea el CSV antes de saber si la fuente arranca.** *Resuelto.*
 `LoggerVivo` abre el archivo en el primer registro, `VivoSesion.iniciar` resuelve
@@ -136,7 +134,7 @@ inicializa cada canal con `sosfilt_zi` en la primera muestra.
 
 ---
 
-## D. Hipótesis resueltas o confirmadas (Fases 2 y 3)
+## D. Hipótesis resueltas o confirmadas (Fases 2 a 4)
 
 1. **`features` casi siempre `None` en modo seco.** *Resuelta.* La causa era
    una ventana de 6 s con muestras NaN; con `vivo.ventana_s = 2.0` y el Welch
@@ -155,6 +153,10 @@ inicializa cada canal con `sosfilt_zi` en la primera muestra.
     sustituye por el P95 de las primeras vueltas del stint y se reinicia por
     cambio de neumáticos inferido de la mediana de grip. Cuatro pruebas fijan el
     comportamiento; la degradación calculada en vivo cambia respecto a la Fase 2.
+ 6. **Rueda degradada enmascarada por la media** (B4). *Corregida en Fase 4.*
+    Kalman por rueda y `R` ampliado para la vuelta parcial. Seis pruebas fijan la
+    equivalencia del filtro incremental, la no refiltración en `estado()` y la
+    separación de la rueda degradada.
 
 ---
 
@@ -166,7 +168,8 @@ inicializa cada canal con `sosfilt_zi` en la primera muestra.
 4. ✅ **Fallback al proxy (A3):** se eliminó la afirmación del plan y quedó como decisión D11 (`NaN`, modo `none`).
 5. ✅ **Documentación (A4, A6, A7, A8, plan 3).** Corregida en Fase 2.
 6. ✅ **Pico robusto y reiniciable (B1).** P95 con congelado tras 5 vueltas, reinicio por retroceso de vuelta o por subida sostenida de la mediana entre vueltas. Los valores de degradación cambian respecto al máximo observado.
-7. ⬜ **Kalman por rueda e incremental (B4/B5)** y **validación con datos reales (C)**.
+7. ✅ **Kalman por rueda e incremental (B4/B5).** Filtro por rueda, `R` ampliado en la vuelta parcial y avance solo al cerrar vuelta.
+8. ⬜ **Validación con datos reales (C).** Queda para el usuario al final, cuando estén todas las mejoras; no se sustituye por más simulación.
 
 ---
 
@@ -183,8 +186,8 @@ inicializa cada canal con `sosfilt_zi` en la primera muestra.
 - [x] B1 — Pico del grip robusto (P95) y reinicio por cambio de neumáticos
 - [x] B2 — `packetId` perdidos contados y expuestos en `estado()`
 - [x] B3 — Suscriptores del bus y crudos protegidos
-- [ ] B4 — Kalman por rueda o con `R` ajustado en la vuelta parcial
-- [ ] B5 — Optimizar `estado()` (hecho solo `bus.ultimas` con `islice`)
+- [x] B4 — Kalman por rueda y `R` ajustado en la vuelta parcial
+- [x] B5 — `estado()` no refiltra: Kalman incremental (`islice` en `bus.ultimas`)
 - [x] B6 — CSV creado solo cuando hay registro y arranque confirmado
 - [x] B7 — Filtro inicializado con `sosfilt_zi`
 - [x] B8 — Dependencia de la banda alta con `corte_hz` documentada
@@ -196,4 +199,6 @@ inicializa cada canal con `sosfilt_zi` en la primera muestra.
 
 > Las casillas marcadas en Fase 2 no implican cambios de algoritmos: el único
 > código nuevo es una prueba que fija que los diagnósticos de captura llegan al
-> estado. B4/B5 y la validación con datos reales siguen abiertos.
+> estado. La Fase 3 corrigió el pico y la Fase 4 el Kalman en vivo (B4/B5).
+> Solo queda abierta la validación con datos reales (C), que ejecuta el usuario
+> al final.

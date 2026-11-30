@@ -8,6 +8,7 @@ import pandas as pd
 from telemetria.adquisicion.fuentes import BusTiempoReal
 from telemetria.adquisicion.motor_vivo import LoggerVivo, MotorVivo
 from telemetria.pipeline.config import columnas_esquema
+from telemetria.pipeline.modelo import KalmanDegradacion
 
 RUEDAS = ("fl", "fr", "rl", "rr")
 
@@ -247,3 +248,122 @@ def test_retroceso_vuelta_reinicia_pico(cfg):
     assert motor._pico_fijado is False
     assert motor._lap_calibracion == 1
     assert motor.estado()["pico_fase"] == "calibrando"
+
+
+# --- B4/B5: Kalman incremental, R parcial y predicción por rueda -----------
+def _alimentar_vueltas(bus, motor, degradacion, vueltas=5, muestras=100):
+    i = 0
+    for lap in range(1, vueltas + 1):
+        for _ in range(muestras):
+            bus.publicar(
+                _muestra(i, lap=lap, grip=0.0, degradacion=degradacion(lap))
+            )
+            i += 1
+    return i
+
+
+def test_kalman_incremental_equivale_a_filtrar(cfg):
+    """Avanzar por vuelta cerrada da el mismo x/P que refiltrar la serie."""
+    bus = BusTiempoReal(max_muestras=100000)
+    motor = MotorVivo(cfg, bus, fuente="seco")
+    i = _alimentar_vueltas(bus, motor, lambda lap: 0.05 * lap)
+    bus.publicar(_muestra(i, lap=6, grip=0.0, degradacion=0.30))  # cierra la 5
+
+    kc = cfg["modelo"]["kalman"]
+    ref = KalmanDegradacion(
+        kc["q_nivel"], kc["q_pendiente"], kc["r"], monotono=kc.get("monotono", True)
+    ).filtrar([0.05 * lap for lap in range(1, 6)])
+    np.testing.assert_allclose(motor._filtro["x"], ref["x"])
+    np.testing.assert_allclose(motor._filtro["P"], ref["P"])
+
+
+def test_estado_no_refiltra_el_kalman(cfg, monkeypatch):
+    """`estado()` consulta el estado incremental en vez de reconstruirlo."""
+    bus = BusTiempoReal(max_muestras=100000)
+    motor = MotorVivo(cfg, bus, fuente="seco")
+    _alimentar_vueltas(bus, motor, lambda lap: 0.05 * lap)
+
+    def fallar(*args, **kwargs):
+        raise AssertionError("filtrar() no debe llamarse desde estado()")
+
+    monkeypatch.setattr(motor._kal, "filtrar", fallar)
+    assert motor.estado()["prediccion"]["media"]
+
+
+def test_r_vuelta_parcial_modera_salto_y_ensancha_banda(cfg):
+    """Más R para la vuelta a medias: menos peso en el salto y más incertidumbre."""
+    predicciones = []
+    for factor in (4.0, 1.0):
+        bus = BusTiempoReal(max_muestras=100000)
+        motor = MotorVivo(cfg, bus, fuente="seco")
+        motor._r_parcial_factor = factor
+        i = _alimentar_vueltas(bus, motor, lambda lap: 0.05 * lap)
+        for _ in range(20):  # vuelta 6 al 20 %, con un salto espurio
+            bus.publicar(_muestra(i, lap=6, grip=0.0, degradacion=0.90))
+            i += 1
+        pred = motor.estado()["prediccion"]
+        # una segunda consulta no debe acumular la vuelta parcial
+        assert motor.estado()["prediccion"]["media"] == pred["media"]
+        predicciones.append(pred)
+
+    amplio, estrecho = predicciones
+    assert amplio["media"][-1] < estrecho["media"][-1]
+    ancho_amplio = amplio["banda_sup"][-1] - amplio["banda_inf"][-1]
+    ancho_estrecho = estrecho["banda_sup"][-1] - estrecho["banda_inf"][-1]
+    assert ancho_amplio > ancho_estrecho
+
+
+def test_prediccion_por_rueda_separa_la_rueda_degradada(cfg):
+    """Un Kalman por rueda evita que la media enmascare una rueda."""
+    bus = BusTiempoReal(max_muestras=100000)
+    motor = MotorVivo(cfg, bus, fuente="ac")
+    i = 0
+    for lap in range(1, 6):
+        for _ in range(100):
+            m = _muestra(i, lap=lap, grip=0.95)
+            m["grip_rr"] = 0.95 - 0.01 * lap
+            bus.publicar(m)
+            i += 1
+
+    pred = motor.estado()["prediccion"]
+    rr = pred["por_rueda"]["rr"]["media"][-1]
+    fl = pred["por_rueda"]["fl"]["media"][-1]
+    assert rr > fl
+    assert pred["media"][-1] > fl
+
+
+def test_reinicio_stint_limpia_kalman_y_por_rueda(cfg):
+    """Al retroceder la vuelta se descartan serie, filtros y predicción."""
+    bus = BusTiempoReal(max_muestras=100000)
+    motor = MotorVivo(cfg, bus, fuente="seco")
+    _alimentar_vueltas(bus, motor, lambda lap: 0.05 * lap)
+    assert motor._filtro is not None
+
+    bus.publicar(_muestra(0, lap=1, grip=0.0, degradacion=0.0))
+    pred = motor.estado()["prediccion"]
+    assert motor._filtro is None
+    assert motor._por_vuelta == {}
+    assert all(h == {} for h in motor._por_vuelta_rueda.values())
+    assert pred["media"] == []
+    assert all(p["media"] == [] for p in pred["por_rueda"].values())
+
+
+def test_cambio_neumaticos_reinicia_tambien_el_filtro(cfg):
+    """La nueva vida de neumáticos descarta la degradación histórica."""
+    bus = BusTiempoReal(max_muestras=100000)
+    motor = MotorVivo(cfg, bus, fuente="ac")
+    i = 0
+    for lap in range(1, 7):
+        for _ in range(100):
+            bus.publicar(_muestra(i, lap=lap, grip=0.90))
+            i += 1
+    assert motor._filtro is not None
+
+    for _ in range(100):
+        bus.publicar(_muestra(i, lap=7, grip=0.99))
+        i += 1
+    bus.publicar(_muestra(i, lap=8, grip=0.99))
+
+    assert motor._filtro is None
+    assert motor._por_vuelta == {}
+    assert motor.estado()["prediccion"]["media"] == []
