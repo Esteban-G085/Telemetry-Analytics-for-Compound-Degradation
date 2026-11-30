@@ -25,6 +25,45 @@ def test_resampleo_deja_dt_constante():
     assert np.allclose(d, 0.01, atol=1e-9)
 
 
+def test_resampleo_no_inventa_vueltas():
+    """El transitorio del filtro no debe crear una vuelta 0 que no existe."""
+    fs_origen = 300.0
+    n = 900
+    t = np.arange(n) / fs_origen
+    df = pd.DataFrame(
+        {
+            "timestamp_s": t,
+            "x": np.sin(2 * np.pi * 5 * t),
+            "lap": np.ones(n, dtype=int),
+        }
+    )
+
+    r = limpieza.resamplear(df, 100.0, fs_origen=fs_origen)
+
+    assert set(r["lap"].unique()) == {1}
+
+
+def test_resampleo_conserva_las_vueltas_reales():
+    fs_origen = 300.0
+    n = 900
+    t = np.arange(n) / fs_origen
+    lap = np.where(t < 1.5, 1, 2)
+    df = pd.DataFrame(
+        {
+            "timestamp_s": t,
+            "x": np.sin(2 * np.pi * 5 * t),
+            "lap": lap,
+        }
+    )
+
+    r = limpieza.resamplear(df, 100.0, fs_origen=fs_origen)
+
+    assert set(r["lap"].unique()) == {1, 2}
+    assert (np.diff(r["lap"].to_numpy()) >= 0).all()
+    # Al final la etiqueta ya es la vuelta 2; el borde no la borra.
+    assert r["lap"].iloc[-1] == 2
+
+
 def test_antialias_elimina_tono_sobre_nyquist():
     fs_origen = 300.0
     n = 6000
