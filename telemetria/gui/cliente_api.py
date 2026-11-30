@@ -14,6 +14,7 @@ Endpoints cubiertos:
     POST /api/modelos/{kalman/estimar,ridge/ajustar,robustez,sensores}
     GET  /api/modelos/features, /api/config, POST/DELETE /api/config
     POST /api/vivo/{iniciar,detener}, GET /api/vivo/{estado,ventana,sesiones,layout}
+    POST /api/vivo/cargar (captura guardada -> prediccion)
     WS   /ws/telemetria, /api/vivo/stream
 """
 
@@ -78,6 +79,8 @@ class ApiClient(QObject):
     error_vivo_sesiones = Signal(str)
     vivo_layout_recibido = Signal(dict)
     error_vivo_layout = Signal(str)
+    vivo_cargado = Signal(dict)
+    error_vivo_cargar = Signal(str)
 
     # Observación mínima para diagnósticos (ruta, código HTTP).
     peticion = Signal(str, int)
@@ -388,6 +391,21 @@ class ApiClient(QObject):
             self.error_vivo_ventana,
         )
 
+    def vivo_control(self, canales: list[str] | None = None, n: int | None = None) -> None:
+        """Pide al WebSocket de vivo otros canales o tamano de ventana.
+
+        El WS arranca con sus ``CANALES_DEFECTO``; para ver las cuatro
+        temperaturas hay que enviarle el control. Es un mensaje de texto por
+        el mismo socket, no una peticion REST.
+        """
+        cuerpo: dict = {}
+        if canales:
+            cuerpo["canales"] = list(canales)
+        if n is not None:
+            cuerpo["n"] = int(n)
+        if cuerpo:
+            self._socket_vivo.sendTextMessage(json.dumps(cuerpo))
+
     def vivo_sesiones(self) -> None:
         self._pedir(
             "/api/vivo/sesiones",
@@ -398,6 +416,23 @@ class ApiClient(QObject):
 
     def vivo_layout(self) -> None:
         self._pedir("/api/vivo/layout", self.vivo_layout_recibido, self.error_vivo_layout)
+
+    def vivo_cargar(self, archivo: str) -> None:
+        """Procesa una captura de `data/vivo/` y la deja activa para prediccion."""
+        def guardar(datos: dict) -> None:
+            self._registrar_sesion(datos)
+            self.vivo_cargado.emit(datos)
+            # Misma señal que /api/sesiones/activa: la ventana cambia a modo
+            # archivo y las demas pestañas recalculan con la sesion nueva.
+            self.sesion_activa_recibida.emit(datos)
+
+        self._pedir(
+            "/api/vivo/cargar",
+            guardar,
+            self.error_vivo_cargar,
+            metodo="POST",
+            cuerpo={"archivo": archivo},
+        )
 
     # -------------------------------------------------------- WebSocket - telemetría
     def conectar_telemetria(self) -> None:

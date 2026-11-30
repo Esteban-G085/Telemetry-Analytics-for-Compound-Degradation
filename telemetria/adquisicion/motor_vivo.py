@@ -60,6 +60,10 @@ PICO_MIN_MUESTRAS = 50
 PICO_SUBIDA_NEUMATICOS = 0.02  # 2 % sobre el pico, medido en la mediana de la vuelta
 PICO_MAX_MUESTRAS = 20000
 
+# El Kalman nivel+pendiente necesita al menos dos vueltas cerradas: con una
+# sola observacion no puede estimar tendencia. No es un fallo, es un requisito.
+MIN_VUELTAS_PREDICCION = 2
+
 
 class MotorVivo:
     def __init__(self, cfg: dict, bus: BusTiempoReal, *, fuente: str = "ac"):
@@ -273,11 +277,13 @@ class MotorVivo:
             n = self.n
             pico = self.pico
             pico_fijado = self._pico_fijado
+            n_filtrados = self._n_filtrados
 
         degradacion = {w: _num(deg[w]) for w in RUEDAS}
         validos = [v for v in degradacion.values() if v is not None]
         media = float(np.mean(validos)) if validos else None
         ventana = self.bus.ultimas(self.W)
+        prediccion = self._predecir()
 
         return {
             "activo": n > 0,
@@ -294,7 +300,10 @@ class MotorVivo:
             "pico_fase": (
                 "fijado" if pico_fijado else ("calibrando" if pico > 0.0 else "sin_grip")
             ),
-            "prediccion": self._predecir(),
+            "prediccion": prediccion,
+            "vueltas_cerradas": n_filtrados,
+            "vueltas_para_predecir": MIN_VUELTAS_PREDICCION,
+            "prediccion_lista": bool(prediccion.get("laps_pred")),
             "features": self._features(ventana),
             "espectro": self._espectro(ventana),
             "canales": self._canales(),
@@ -395,7 +404,7 @@ class MotorVivo:
                 w: {"media": [], "banda_inf": [], "banda_sup": []} for w in RUEDAS
             },
         }
-        if n_filtrados < 2 or estado is None:
+        if n_filtrados < MIN_VUELTAS_PREDICCION or estado is None:
             return salida
 
         r_parcial = self._r_vuelta_parcial(cuenta, n_por_vuelta)

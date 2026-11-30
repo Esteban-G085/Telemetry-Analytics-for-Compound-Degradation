@@ -17,23 +17,6 @@ class EntradaCargar(BaseModel):
     nombre: str
 
 
-def resumen(sesion: adaptador.Sesion) -> dict:
-    """Metadatos de una sesion ya procesada."""
-    return {
-        "id": sesion.id,
-        "nombre": sesion.nombre,
-        "ruta": sesion.ruta,
-        "fs": sesion.fs,
-        "n_muestras": int(len(sesion.limpio)),
-        "n_ventanas": int(len(sesion.feats)),
-        "laps": sesion.laps,
-        "vueltas": sesion.vueltas_meta(),
-        "tiene_verdad": sesion.verdad is not None,
-        "registro": sesion.registro,
-        "canales": adaptador.columnas_disponibles(sesion),
-    }
-
-
 @router.get("")
 def listar(cache: CacheMemoria = Depends(cache_actual)) -> dict:
     return {"sesiones": cache.listar(), "activa": cache.activa}
@@ -43,7 +26,7 @@ def listar(cache: CacheMemoria = Depends(cache_actual)) -> dict:
 def activa(cache: CacheMemoria = Depends(cache_actual)) -> dict:
     if cache.activa is None:
         raise HTTPException(status_code=404, detail="No hay sesion activa")
-    return resumen(cache.activa_o_error())
+    return adaptador.resumen(cache.activa_o_error())
 
 
 @router.post("/cargar")
@@ -55,7 +38,7 @@ async def cargar(entrada: EntradaCargar, cache: CacheMemoria = Depends(cache_act
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:  # esquema invalido
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    return resumen(sesion)
+    return adaptador.resumen(sesion)
 
 
 @router.post("/subir")
@@ -72,4 +55,4 @@ async def subir(
         )
     except (ValueError, UnicodeDecodeError) as exc:
         raise HTTPException(status_code=422, detail=f"CSV invalido: {exc}") from exc
-    return resumen(sesion)
+    return adaptador.resumen(sesion)

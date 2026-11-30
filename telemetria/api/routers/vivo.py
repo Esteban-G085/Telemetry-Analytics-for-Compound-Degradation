@@ -5,6 +5,7 @@
   - ``GET  /api/vivo/estado``   degradacion actual, prediccion, features, espectro
   - ``GET  /api/vivo/ventana``  ultimas N muestras (osciloscopio)
   - ``GET  /api/vivo/sesiones`` CSV disponibles para el modo seco
+  - ``POST /api/vivo/cargar``   procesa una captura y la deja activa para predecir
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
 from telemetria.api.dependencias import vivo_actual
+from telemetria.api.servicios import adaptador_pipeline as adaptador
 from telemetria.api.servicios.vivo import FUENTES, VivoSesion
 
 router = APIRouter(prefix="/api/vivo", tags=["vivo"])
@@ -24,6 +26,10 @@ class EntradaIniciar(BaseModel):
     archivo: str | None = None
     ritmo_hz: float | None = None
     bucle: bool = False
+
+
+class EntradaCargarCaptura(BaseModel):
+    archivo: str
 
 
 @router.post("/iniciar")
@@ -69,6 +75,20 @@ def ventana(
 @router.get("/sesiones")
 def sesiones(vivo: VivoSesion = Depends(vivo_actual)) -> dict:
     return {"sesiones": vivo.listar()}
+
+
+@router.post("/cargar")
+async def cargar_captura(
+    entrada: EntradaCargarCaptura, vivo: VivoSesion = Depends(vivo_actual)
+) -> dict:
+    """Carga una captura de ``data/vivo/`` en la cache de prediccion."""
+    try:
+        sesion = await run_in_threadpool(vivo.cargar_en_cache, entrada.archivo)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (ValueError, OSError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return adaptador.resumen(sesion)
 
 
 @router.get("/layout")

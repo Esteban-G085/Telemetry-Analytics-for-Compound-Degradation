@@ -170,7 +170,7 @@ comparador no pisa el gráfico de detalle.
 | `vistas/v_laboratorio.py` | «Taller de modelos»: todos los parámetros (Q/R/monotonía y alpha), tabla antes/después de la configuración y features con tooltips. |
 | `vistas/v_robustez.py` | MAE vs SNR y simulador de fallo de sensores con evaluación individual y combinada separadas. |
 | `vistas/v_replay.py` | Replay de una vuelta: comparador multi-señal con cursor, progreso %, diferencia A − B, minimapa/rango visible y ejes con unidades; detalle crudo vs. limpio con outliers y KPIs. Ambos usan `max_puntos` adaptativo y LTTB local. |
-| `vistas/v_vivo.py` | Captura en vivo: iniciar/detener, estado, osciloscopio. |
+| `vistas/v_vivo.py` | Captura en vivo: iniciar/detener, estado formateado, osciloscopio de seis paneles y carga de la captura guardada en Predicción. |
 
 ## Pestañas disponibles
 
@@ -235,6 +235,14 @@ En la pestaña **En vivo**, al iniciar una captura se abre automáticamente el
 WebSocket `/api/vivo/stream`, que empuja JSON tipo `vivo` cada ~100 ms con el
 estado del motor y la ventana reciente para el osciloscopio en tiempo real.
 
+El osciloscopio tiene **seis paneles apilados** con un eje de tiempo común:
+acelerador, freno y las cuatro temperaturas de núcleo de neumático
+(`temp_core_c_fl`, `fr`, `rl`, `rr`). Cada panel conserva su propio cursor y su
+propio zoom; el botón **Ver todas las ventanas** los devuelve al encuadre
+inicial. Si un canal no llega en la trama, su panel lo indica con `· sin datos`.
+La GUI envía la lista de canales al WebSocket al conectarse, así que el backend
+no recorta la ventana a su lista por defecto.
+
 El panel de estado muestra también el diagnóstico de la captura: paquetes
 perdidos (saltos de `packetId`), frecuencia realmente medida y fallos de
 suscriptores. Un valor distinto de cero indica un problema de adquisición, no
@@ -243,6 +251,18 @@ en `NaN` (los valores llegan como `None` y el modo es `none`) en lugar de
 inventar un valor con el proxy de tiempos. Esta coherencia es la Fase 2 y se
 detalla en
 [`docs/MEJORAS_Y_HOJA_DE_RUTA.md`](docs/MEJORAS_Y_HOJA_DE_RUTA.md).
+
+La degradación y la predicción se muestran ya formateadas por rueda, no como
+diccionarios. Cuando aún no hay dos vueltas cerradas, la predicción dice
+`faltan N vueltas cerradas (x/2)`: el Kalman de nivel y pendiente necesita al
+menos dos vueltas, no es un fallo de la captura.
+
+Debajo aparece la **captura guardada**: su ruta dentro de `data/vivo/` y su
+tamaño. El botón **Cargar captura en Predicción** procesa ese CSV y lo deja
+activo para la pestaña Predicción sin copiarlo a `data/raw/`; al terminar, la
+ventana pasa a modo archivo y las demás pestañas recalculan con la sesión nueva.
+Una captura de una sola vuelta se carga igual, pero no produce predicción hasta
+que haya al menos dos vueltas cerradas.
 
 ## Tecnologías
 
@@ -266,7 +286,7 @@ usaba (`/stint`, dispersión y correlación).
 .venv\Scripts\python.exe -B -m pytest -q -p no:cacheprovider
 ```
 
-**210 tests** en total, de los cuales **43** son de humo de la GUI en modo
+**222 tests** en total (`221 passed, 1 skipped`), de los cuales **46** son de humo de la GUI en modo
 `offscreen`. Comprueban que arranca sin sesión, que se refresca al cargar una,
 que las 7 pestañas tienen ayuda visible, que los selectores usan nombres
 amables y ocultan las columnas de contexto, y que el comparador de Replay

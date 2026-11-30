@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from pathlib import Path
 
 import pytest
 
@@ -35,6 +36,11 @@ def test_estado_inicial_inactivo(cliente_vivo):
     estado = c.get("/api/vivo/estado").json()
     assert estado["activo"] is False
     assert estado["n"] == 0
+    assert estado["ruta_csv"] is None
+    assert estado["tamano_kb"] is None
+    assert estado["vueltas_cerradas"] == 0
+    assert estado["vueltas_para_predecir"] == 2
+    assert estado["prediccion_lista"] is False
 
 
 def test_iniciar_seco_y_ventana(cliente_vivo):
@@ -69,6 +75,44 @@ def test_detener_cierra_el_csv(cliente_vivo):
     # el CSV registrado se abre y trae al menos cabecera + filas
     registrado = next(n for n in nombres if n.startswith("demo_"))
     assert (dir_vivo / registrado).exists()
+
+
+def test_cargar_captura_en_prediccion(cliente_vivo):
+    """La captura guardada se procesa y queda activa sin copiarla a data/raw."""
+    c, dir_vivo = cliente_vivo
+    c.post("/api/vivo/iniciar", json={"fuente": "seco", "archivo": "demo.csv", "ritmo_hz": 0})
+    _esperar_muestras(c)
+    c.post("/api/vivo/detener")
+    nombres = [s["nombre"] for s in c.get("/api/vivo/sesiones").json()["sesiones"]]
+    registrado = next(n for n in nombres if n.startswith("demo_"))
+
+    r = c.post("/api/vivo/cargar", json={"archivo": registrado})
+    assert r.status_code == 200, r.text
+    sesion = r.json()
+    assert sesion["id"] == Path(registrado).stem
+    assert sesion["n_muestras"] > 0
+    assert sesion["laps"]
+    assert sesion["ruta"] is None
+
+    activa = c.get("/api/sesiones/activa").json()
+    assert activa["id"] == sesion["id"]
+    assert activa["n_muestras"] == sesion["n_muestras"]
+
+
+@pytest.mark.parametrize(
+    "archivo", ["../demo.csv", "sub/demo.csv", "no_existe.csv", "demo.txt"]
+)
+def test_cargar_captura_rechaza_rutas_y_no_csv(cliente_vivo, archivo):
+    c, _ = cliente_vivo
+    r = c.post("/api/vivo/cargar", json={"archivo": archivo})
+    assert r.status_code in (404, 422)
+
+
+def test_cargar_captura_invalida_422(cliente_vivo):
+    c, dir_vivo = cliente_vivo
+    (dir_vivo / "rota.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+    r = c.post("/api/vivo/cargar", json={"archivo": "rota.csv"})
+    assert r.status_code == 422
 
 
 def test_fuente_invalida(cliente_vivo):
@@ -153,3 +197,26 @@ def test_ws_vivo_emite_tramas(cliente_vivo):
         assert datos["tipo"] == "vivo"
         assert "ventana" in datos
         assert "degradacion" in datos
+
+
+def test_ws_vivo_acepta_control_de_canales(cliente_vivo):
+    """La GUI pide sus 6 canales; el WS debe respetar el control, no el defecto."""
+    c, _ = cliente_vivo
+    c.post("/api/vivo/iniciar", json={"fuente": "seco", "archivo": "demo.csv", "ritmo_hz": 0})
+    _esperar_muestras(c)
+    canales = [
+        "throttle",
+        "brake",
+        "temp_core_c_fl",
+        "temp_core_c_fr",
+        "temp_core_c_rl",
+        "temp_core_c_rr",
+    ]
+    with c.websocket_connect("/api/vivo/stream") as ws:
+        ws.send_json({"canales": canales, "n": 50})
+        datos = ws.receive_json()
+        ventana = datos["ventana"]
+        assert set(ventana["series"]) <= set(canales)
+        assert "throttle" in ventana["series"]
+        assert ventana["n"] <= 50
+        assert len(ventana["t"]) <= 50

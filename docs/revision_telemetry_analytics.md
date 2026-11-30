@@ -109,6 +109,12 @@ inicializa cada canal con `sosfilt_zi` en la primera muestra.
 
 **B11.** `_detener_sin_lock` cierra el logger tras `join(timeout=1.5)` sin comprobar que el hilo terminó. Si sigue escribiendo, `registrar` lanza `ValueError` sobre un archivo cerrado, lo que activa B3. *Resuelto.* Se hace un segundo `join` y `LoggerVivo.registrar` ignora escrituras tras `cerrar()` (pruebas `test_logger_ignora_escritura_tras_cerrar`, `test_detener_bajo_carga`).
 
+**B12.** El osciloscopio en vivo dibujaba un solo canal y nunca enviaba el control de canales al WebSocket; la llamada REST `vivo_ventana` no tenía señal conectada. *Resuelto.* Seis paneles con eje de tiempo común, `CANALES_VIVO` enviado por `/api/vivo/stream`, cursor y zoom independientes, botón **Ver todas las ventanas** y `· sin datos` por canal ausente (pruebas en `tests/test_gui.py` y `tests/test_vivo_api.py`).
+
+**B13.** La captura en vivo se guardaba en `data/vivo/`, pero no había camino a la pestaña Predicción: solo `data/raw/` se podía cargar. *Resuelto.* `POST /api/vivo/cargar` procesa una captura de `data/vivo/` y la deja activa sin copiarla; `CacheMemoria.cargar_contenido` es el punto de entrada. El nombre se valida contra rutas y subcarpetas (404/422). La GUI muestra ruta y tamaño y ofrece **Cargar captura en Predicción**.
+
+**B14.** El filtro antialias de `limpieza.resamplear` redondeaba el transitorio del borde a una vuelta inexistente: la captura `ac_20261130_175807.csv` aparecía con `lap = 0` y una muestra. *Resuelto.* `lap` se conserva como etiqueta y solo se corrige si cae fuera de las vueltas reales; la captura pasa a `{1: 19875}` (pruebas `test_resampleo_no_inventa_vueltas`, `test_resampleo_conserva_las_vueltas_reales`).
+
 ---
 
 ## C. Validación y documentación
@@ -169,7 +175,8 @@ inicializa cada canal con `sosfilt_zi` en la primera muestra.
 5. ✅ **Documentación (A4, A6, A7, A8, plan 3).** Corregida en Fase 2.
 6. ✅ **Pico robusto y reiniciable (B1).** P95 con congelado tras 5 vueltas, reinicio por retroceso de vuelta o por subida sostenida de la mediana entre vueltas. Los valores de degradación cambian respecto al máximo observado.
 7. ✅ **Kalman por rueda e incremental (B4/B5).** Filtro por rueda, `R` ampliado en la vuelta parcial y avance solo al cerrar vuelta.
-8. ⬜ **Validación con datos reales (C).** Queda para el usuario al final, cuando estén todas las mejoras; no se sustituye por más simulación.
+8. ✅ **Osciloscopio de seis paneles y puente captura → Predicción (B12/B13/B14).** Seis canales por WebSocket, carga de `data/vivo/` sin copiar a `data/raw/` y `lap` sin fantasmas en el resampleo.
+9. ⬜ **Validación con datos reales (C).** Queda para el usuario al final, cuando estén todas las mejoras; no se sustituye por más simulación.
 
 ---
 
@@ -194,6 +201,9 @@ inicializa cada canal con `sosfilt_zi` en la primera muestra.
 - [x] B9 — Welch interpola huecos internos
 - [x] B10 — Retroceso de vuelta reinicia el *stint*
 - [x] B11 — Cierre del logger seguro bajo carga
+- [x] B12 — Osciloscopio de seis paneles y control de canales por WebSocket
+- [x] B13 — Captura de `data/vivo/` cargable en Predicción (`POST /api/vivo/cargar`)
+- [x] B14 — `resamplear` no inventa vueltas al redondear el borde
 - [ ] C — Validación con datos reales de AC (tests faltantes ya cubiertos)
 - [x] D — Cuatro hipótesis verificadas o documentadas
 

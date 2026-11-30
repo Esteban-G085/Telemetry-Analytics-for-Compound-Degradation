@@ -244,6 +244,7 @@ bien.
 | `GET /api/vivo/estado` | Estado del motor (muestras, vuelta, grip, degradación, predicción, ruta del CSV) + diagnóstico de captura (`paquetes_perdidos`, `fs_medida`, `errores_subs`). |
 | `GET /api/vivo/ventana` | Ventana deslizante para el osciloscopio (`canales`, `n`). |
 | `GET /api/vivo/sesiones` | Capturas guardadas en `data/vivo/`. |
+| `POST /api/vivo/cargar` | Procesa una captura de `data/vivo/` (`{"archivo": "<nombre>"}`) y la deja activa para Predicción, sin copiarla a `data/raw/`. |
 | `GET /api/vivo/layout` | Diagnóstico de la memoria compartida (¿está AC publicando?). |
 
 ### WebSocket `/api/vivo/stream`
@@ -321,7 +322,10 @@ controles de la otra fuente: con un CSV cargado no se puede usar el WebSocket
 ni la pestaña **En vivo**; con el botón **Cambiar a modo vivo** ocurre al revés.
 El panel superior permite conectar/desconectar `/ws/telemetria` solo en modo
 vivo. En la pestaña **En vivo**, al iniciar una captura se abre automáticamente
-`/api/vivo/stream` (~10 Hz) para el osciloscopio. Detalles en `GUI_USO.md`.
+`/api/vivo/stream` (~10 Hz). La GUI envía los seis canales del osciloscopio
+(acelerador, freno y las cuatro temperaturas de núcleo) y los dibuja en paneles
+apilados con cursor y zoom independientes. La captura guardada se puede cargar
+en Predicción con un botón, sin pasar por `data/raw/`. Detalles en `GUI_USO.md`.
 
 > Las gráficas usan **pyqtgraph**. Al actualizar una curva conviene pasar siempre
 > `x` e `y` a `setData()`: un `setData(valores)` solo interpreta el array como
@@ -333,7 +337,7 @@ vivo. En la pestaña **En vivo**, al iniciar una captura se abre automáticament
 python -m pytest -q
 ```
 
-**210 tests** de Python en verde (incluidos 43 de humo de la GUI en modo `offscreen`).
+**222 tests** de Python (`221 passed, 1 skipped`; incluidos 46 de humo de la GUI en modo `offscreen`).
 Cobertura por área:
 
 | Fichero | Qué cubre |

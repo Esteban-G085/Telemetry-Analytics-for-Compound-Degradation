@@ -12,7 +12,11 @@ import time
 from pathlib import Path
 
 from telemetria.adquisicion.fuentes import BusTiempoReal, FuenteCSV, FuenteVivo
-from telemetria.adquisicion.motor_vivo import LoggerVivo, MotorVivo
+from telemetria.adquisicion.motor_vivo import (
+    MIN_VUELTAS_PREDICCION,
+    LoggerVivo,
+    MotorVivo,
+)
 
 from telemetria.api.servicios.cache_memoria import RAIZ, CacheMemoria
 
@@ -144,6 +148,11 @@ class VivoSesion:
                 "degradacion_modo": "none",
                 "paquetes_perdidos": 0,
                 "errores_subs": 0,
+                "ruta_csv": None,
+                "tamano_kb": None,
+                "vueltas_cerradas": 0,
+                "vueltas_para_predecir": MIN_VUELTAS_PREDICCION,
+                "prediccion_lista": False,
             }
         estado = self.motor.estado()
         # `activo` = capturando ahora mismo (el motor lo usa como "hay datos").
@@ -153,6 +162,12 @@ class VivoSesion:
             self.error = errores[-1]
         estado["error"] = self.error
         estado["ruta_csv"] = self.ruta_csv
+        ruta = Path(self.ruta_csv) if self.ruta_csv else None
+        estado["tamano_kb"] = (
+            round(ruta.stat().st_size / 1024.0, 1)
+            if ruta is not None and ruta.is_file()
+            else None
+        )
         estado["segundos"] = (
             round(time.time() - self.iniciada_en, 2) if self.iniciada_en else None
         )
@@ -168,6 +183,22 @@ class VivoSesion:
         if self.motor is None:
             return {"t": [], "series": {}, "lap": [], "n": 0}
         return self.motor.ventana(n=n, canales=canales)
+
+    def cargar_en_cache(self, archivo: str):
+        """Procesa una captura de ``data/vivo/`` y la deja activa para predecir.
+
+        Solo acepta un nombre de archivo, no una ruta: asi la captura no puede
+        salirse de la carpeta de vivo ni leer CSV ajenos al proyecto.
+        """
+        nombre = (archivo or "").strip()
+        if not nombre or Path(nombre).name != nombre:
+            raise ValueError("archivo debe ser un nombre de data/vivo, sin rutas")
+        if Path(nombre).suffix.lower() != ".csv":
+            raise ValueError("archivo debe ser un CSV de data/vivo")
+        ruta = (self.dir_vivo / nombre).resolve()
+        if ruta.parent != self.dir_vivo.resolve() or not ruta.is_file():
+            raise FileNotFoundError(f"captura no encontrada en data/vivo: {nombre}")
+        return self.cache.cargar_contenido(ruta.read_bytes(), nombre)
 
     def listar(self) -> list[dict]:
         self.dir_vivo.mkdir(parents=True, exist_ok=True)

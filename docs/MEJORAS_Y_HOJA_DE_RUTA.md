@@ -218,3 +218,83 @@ métricas: `KalmanDegradacion.paso` ya existía y aquí solo se usa desde el mot
 Verificación: `22 passed` en `tests/test_motor_vivo.py` y `210 passed` en la
 suite completa (204 de la Fase 3 más 6 pruebas nuevas). Resto de mejoras
 pendiente: solo **C**, validación con datos reales, a cargo del usuario.
+
+---
+
+## Fase 5: osciloscopio de seis paneles y captura viva → Predicción
+
+Está dividida en dos etapas: **A** para el osciloscopio y **B** para el puente
+entre la captura guardada y la pestaña Predicción. No se toca ningún algoritmo
+científico ni la etiqueta de entrenamiento.
+
+### Etapa A — seis canales en el osciloscopio
+
+Antes la vista En vivo dibujaba **un solo canal** (`next(iter(series))`) y nunca
+enviaba el control de canales al WebSocket, así que el backend seguía con su
+lista por defecto. Además, la llamada REST `vivo_ventana` no tenía señal
+conectada: el resultado se perdía.
+
+- La GUI envía `{"canales": [...], "n": 500}` por `/api/vivo/stream` al
+  conectarse. Los seis canales son `throttle`, `brake`, `temp_core_c_fl`,
+  `temp_core_c_fr`, `temp_core_c_rl` y `temp_core_c_rr` (`CANALES_VIVO`).
+- Seis paneles apilados comparten el eje de tiempo. Cada panel tiene su propio
+  `PlotWidget`, cursor y zoom independiente; el botón **Ver todas las ventanas**
+  devuelve los seis al encuadre inicial.
+- `_on_mensaje_vivo` dibuja las seis series. Si un canal no llega en la trama,
+  el panel muestra `· sin datos` en lugar de quedar en blanco sin explicación.
+- `ApiClient.vivo_control()` envía el JSON por el socket vivo y se eliminó la
+  llamada REST muerta.
+
+### Etapa B — la captura guardada se puede predecir
+
+La captura en vivo **sí** se guardaba en `data/vivo/`, pero no había forma de
+usarla desde la GUI y la pestaña Predicción seguía con la sesión anterior. Ahora:
+
+- `POST /api/vivo/cargar` recibe `{"archivo": "<nombre>"}`, lo restringe a
+  `data/vivo/` (sin rutas ni subcarpetas), procesa el CSV y lo deja **activo**
+  en la caché de sesiones. Devuelve el mismo resumen que
+  `/api/sesiones/cargar`.
+- `VivoSesion.cargar_en_cache()` valida el nombre y el sufijo `.csv`; el router
+  responde `404` si no existe y `422` si no se puede procesar.
+- En la GUI, el panel de estado muestra la ruta guardada y su tamaño, y el
+  botón **Cargar captura en Predicción** procesa la captura sin copiarla a
+  `data/raw/`. Al terminar, la ventana pasa a modo archivo y las demás pestañas
+  recalculan con la sesión nueva.
+- El estado formatea la degradación por rueda y la predicción (media y banda) en
+  lugar de imprimir diccionarios. Mientras no haya dos vueltas cerradas, dice
+  `faltan N vueltas cerradas (x/2)`: no es un error, es el requisito del Kalman
+  de nivel+pendiente (`MIN_VUELTAS_PREDICCION`).
+- `GET /api/vivo/estado` añade `tamano_kb`, `vueltas_cerradas`,
+  `vueltas_para_predecir` y `prediccion_lista` como claves nuevas.
+- Se corrigió un **fantasma de vuelta** en `limpieza.resamplear`: el filtro
+  antialias redondeaba el transitorio del borde a `lap = 0`. Ahora `lap` se
+  conserva como etiqueta y solo se corrige si cae fuera de las vueltas reales
+  del CSV. La captura `ac_20261130_175807.csv` pasa de `{0: 1, 1: 19874}` a
+  `{1: 19875}`.
+
+### Contratos y compatibilidad
+
+| Superficie | Cambio | Compatibilidad |
+|---|---|---|
+| `POST /api/vivo/cargar` | Endpoint nuevo. | No afecta a los existentes. |
+| `GET /api/vivo/estado` | Claves nuevas `tamano_kb`, `vueltas_cerradas`, `vueltas_para_predecir`, `prediccion_lista`. | Las claves anteriores se conservan. |
+| `ApiClient.vivo_control()` / `vivo_cargar()` | Métodos nuevos. | Ninguna llamada existente cambia. |
+| `limpieza.resamplear()` | `lap` ya no se interpola ni se filtra con antialias. | El resto de columnas mantiene su tratamiento. |
+
+### Verificación
+
+```bash
+python -m pytest tests/test_limpieza.py -q
+python -m pytest tests/test_vivo_api.py tests/test_motor_vivo.py -q
+python -m pytest tests/test_gui.py -q
+python -m pytest -q
+```
+
+Resultados: `12 passed` en limpieza, `40 passed` en vivo + motor, `46 passed` en
+GUI y `221 passed, 1 skipped` en la suite completa. `compileall` y
+`git diff --check` sin errores.
+
+La captura real de una sola vuelta sigue sin producir predicción: `lap = 1` en
+todo el CSV significa cero vueltas cerradas, y el Kalman necesita al menos dos.
+Eso es esperado y se explica en la interfaz; la validación con datos reales
+sigue siendo la sección **C**, a cargo del usuario.

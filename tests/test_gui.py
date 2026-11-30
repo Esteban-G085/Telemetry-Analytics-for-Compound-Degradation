@@ -22,6 +22,7 @@ from PySide6.QtWidgets import QApplication, QFrame, QLabel
 from telemetria.gui.cliente_api import ApiClient
 from telemetria.gui.reduccion import presupuesto_puntos
 from telemetria.gui.ventana_principal import VentanaPrincipal
+from telemetria.gui.vistas.v_vivo import CANALES_VIVO
 
 SESION = {
     "nombre": "sim_test_99.csv",
@@ -114,6 +115,14 @@ class ApiFalso(ApiClient):
 
     def vivo_layout(self) -> None:
         self.llamadas.append("vivo_layout")
+
+    def vivo_control(self, canales=None, n=None) -> None:
+        self.llamadas.append("vivo_control")
+        self.kwargs["vivo_control"] = {"canales": canales, "n": n}
+
+    def vivo_cargar(self, archivo: str) -> None:
+        self.llamadas.append("vivo_cargar")
+        self.kwargs["vivo_cargar"] = {"archivo": archivo}
 
     def cerrar(self) -> None:
         pass
@@ -1281,29 +1290,116 @@ def test_robustez_acumula_puntos_y_explica_estados(ventana, api) -> None:
 
 def test_vivo_dibuja_trama_ws_con_cursor_y_navegacion(ventana, api) -> None:
     vivo = ventana.pestanas.widget(6)
+
+    api.estado_vivo.emit("conectado")
+    control = api.kwargs["vivo_control"]
+    assert control["canales"] == list(CANALES_VIVO)
+    assert control["n"] == 500
+
+    tiempos = [0.0, 1.0, 2.0]
+    series = {
+        "throttle": [0.0, 1.0, 0.5],
+        "brake": [1.0, 0.0, 0.5],
+        "temp_core_c_fl": [70.0, 71.0, 72.0],
+        "temp_core_c_fr": [60.0, 61.0, 62.0],
+        "temp_core_c_rl": [50.0, 51.0, 52.0],
+        "temp_core_c_rr": [80.0, 81.0, 82.0],
+    }
+    api.mensaje_vivo.emit(
+        {"tipo": "vivo", "ventana": {"t": tiempos, "series": series, "n": 3}}
+    )
+
+    assert set(vivo.paneles) == set(CANALES_VIVO)
+    for canal, panel in vivo.paneles.items():
+        x, y = panel.curva.getData()
+        assert x == pytest.approx(tiempos)
+        assert y == pytest.approx(series[canal])
+        assert panel.contexto.minimapa is None
+        assert "Ventana:" in panel.contexto.lbl_rango.text()
+
+    panel = vivo.paneles["temp_core_c_fl"]
+    panel._cursor.mover(panel.grafico.plotItem.sceneBoundingRect().center())
+    texto = panel._cursor.lectura
+    assert "t =" in texto and "°C" in texto
+
+    for control in (
+        panel.contexto.barra.btn_acercar,
+        panel.contexto.barra.btn_mover,
+        panel.contexto.barra.btn_region,
+    ):
+        assert control.toolTip()
+
+
+def test_vivo_marca_sin_datos_el_canal_ausente(ventana, api) -> None:
+    vivo = ventana.pestanas.widget(6)
     api.mensaje_vivo.emit(
         {
             "tipo": "vivo",
-            "ventana": {
-                "t": [0.0, 1.0, 2.0],
-                "series": {"speed_kmh": [10.0, 20.0, 30.0]},
-            },
+            "ventana": {"t": [0.0, 1.0], "series": {"throttle": [0.0, 1.0]}},
         }
     )
 
-    x, y = vivo.curva.getData()
-    assert x == pytest.approx([0.0, 1.0, 2.0])
-    assert y == pytest.approx([10.0, 20.0, 30.0])
+    x, y = vivo.paneles["throttle"].curva.getData()
+    assert x == pytest.approx([0.0, 1.0])
+    assert y == pytest.approx([0.0, 1.0])
 
-    vivo._cursor.mover(vivo.grafico.plotItem.sceneBoundingRect().center())
-    texto = vivo._cursor.lectura
-    assert "t =" in texto and "km/h" in texto
+    x_ausente, _ = vivo.paneles["brake"].curva.getData()
+    assert x_ausente is None or len(x_ausente) == 0
+    assert "sin datos" in vivo.paneles["brake"].grafico.plotItem.titleLabel.text
 
-    assert vivo.contexto.minimapa is None
-    assert "Ventana:" in vivo.contexto.lbl_rango.text()
-    for control in (
-        vivo.contexto.barra.btn_acercar,
-        vivo.contexto.barra.btn_mover,
-        vivo.contexto.barra.btn_region,
-    ):
-        assert control.toolTip()
+    # El boton global no falla aunque algun plano no tenga datos.
+    vivo._ver_todas_las_ventanas()
+
+
+def test_vivo_muestra_ruta_y_formatea_el_estado(ventana, api) -> None:
+    ventana._cambiar_modo("vivo")
+    vivo = ventana.pestanas.widget(6)
+    api.vivo_estado_recibido.emit(
+        {
+            "activo": False,
+            "n": 1234,
+            "lap": 1,
+            "vueltas_cerradas": 1,
+            "vueltas_para_predecir": 2,
+            "degradacion": {"fl": 0.01, "fr": 0.02, "rl": None, "rr": 0.03},
+            "degradacion_media": 0.02,
+            "prediccion": {},
+            "ruta_csv": r"C:\datos\data\vivo\ac_20260101_120000.csv",
+            "tamano_kb": 12.5,
+        }
+    )
+
+    assert "Muestras: 1234" in vivo.lbl_estado.text()
+    assert "Vuelta: 1" in vivo.lbl_estado.text()
+    assert "faltan 1 para predecir" in vivo.lbl_estado.text()
+    assert "Degradación media: 0.0200" in vivo.lbl_degradacion.text()
+    assert "FL 0.010" in vivo.lbl_degradacion.text()
+    assert "RR 0.030" in vivo.lbl_degradacion.text()
+    assert "faltan 1 vueltas cerradas" in vivo.lbl_prediccion.text()
+    assert "data/vivo/ac_20260101_120000.csv" in vivo.lbl_captura.text()
+    assert "12.5 KB" in vivo.lbl_captura.text()
+    assert vivo.btn_cargar_prediccion.isEnabled()
+
+
+def test_vivo_carga_la_captura_en_prediccion(ventana, api) -> None:
+    ventana._cambiar_modo("vivo")
+    vivo = ventana.pestanas.widget(6)
+    api.vivo_estado_recibido.emit(
+        {
+            "activo": False,
+            "ruta_csv": r"C:\datos\data\vivo\ac_20260101_120000.csv",
+            "tamano_kb": 12.5,
+        }
+    )
+    vivo.btn_cargar_prediccion.click()
+    assert api.kwargs["vivo_cargar"] == {"archivo": "ac_20260101_120000.csv"}
+
+    api.vivo_cargado.emit(
+        {
+            "id": "ac_20260101_120000",
+            "nombre": "ac_20260101_120000.csv",
+            "n_muestras": 1234,
+        }
+    )
+    assert "cargada en Predicción" in vivo.lbl_captura.text()
+    assert "1234 muestras" in vivo.lbl_captura.text()
