@@ -41,7 +41,7 @@ generador F1 (usado como **modo seco** para desarrollar sin AC en pista).
 | D3 | Fuente de datos | **F3 (logger propio) para el vivo; F1 como «modo seco»** | El modo seco reproduce un CSV por **la misma ruta de código** que el dato real, así que sirve para desarrollar y para los tests sin depender de AC. |
 | D4 | Frecuencia de muestreo | **Captura ≈333 Hz (`fs_original`); bus a 100 Hz (`fs_salida`)** | La física de AC se actualiza a ~333 Hz; el pipeline (features, Welch) está diseñado a 100 Hz. Se decima con un **acumulador temporal sobre los `timestamp_s` reales** para respetar el jitter medido, no el `dt` nominal. |
 | D5 | Acondicionamiento causal | **Outliers mediana/MAD causal + IIR Butterworth SOS (20 Hz) muestra a muestra + decimación** | En vivo no hay futuro. El detector causal sustituye el pico por un *zero-order hold* y marca la salida como no válida; el IIR conserva su estado entre llamadas (forma II traspuesta, escalar y rápida) y arranca con `sosfilt_zi` para no subir desde 0. |
-| D6 | Degradación en vivo | **`tyreWear` (grip) normalizado contra el máximo observado en la captura** | En AC1 `tyreWear[4]` es una señal de **agarre/salud** (no monótona): al calentar sube y al degradarse baja. Se normaliza `(pico − grip)/pico` y se limita a `[0,1]`. El pico es el **máximo visto** (no un P95) y no se reinicia por cambio de neumáticos; solo se limpia la historia cuando la vuelta retrocede (B10). **Sin grip utilizable la degradación queda en `NaN` (modo `none`)**; no cae al proxy de tiempos (D11). El pico robusto sigue pendiente en B1. |
+| D6 | Degradación en vivo | **`tyreWear` (grip) normalizado contra un pico robusto P95** | En AC1 `tyreWear[4]` es una señal de **agarre/salud** (no monótona): al calentar sube y al degradarse baja. Se normaliza `(pico − grip)/pico` y se limita a `[0,1]`. El pico es el **P95 de las primeras 5 vueltas del stint** (o hasta 20000 muestras) y se congela; se recalibra si la vuelta retrocede (B10) o si la mediana de grip de la vuelta cerrada supera el pico en >2 % (cambio de neumáticos inferido, B1). **Sin grip utilizable la degradación queda en `NaN` (modo `none`)**; no cae al proxy de tiempos (D11). |
 | D7 | Registro de la captura | **`LoggerVivo`: `<nombre>.csv` **crudo** (esquema + `packetId`/`grip_*`/`degradacion`)** | El logger se suscribe a la fuente **antes** del acondicionador, así el CSV es reprocesable en batch sin doble filtrado. No escribe un `_verdad.csv` aparte: la verdad se recalcula en batch desde el propio CSV. El modo seco sí **lee** un `<nombre>_verdad.csv` si ya existe al lado del archivo reproducido. |
 | D8 | Transporte a la GUI | **WebSocket `/api/vivo/stream` empujando JSON a ~10 Hz (`fps_ws`)** | Más rápido que lo que el ojo necesita y mucho más barato que empujar cada muestra de 100 Hz. La ventana se reenvía completa (200 puntos, 2 s) y el cliente solo repinta. |
 | D9 | Vista de la interfaz | **Vista 7 «En vivo»** | La GUI ya tenía 6 pestañas (la 6 es Replay, que reproduce en local). La captura servidor→cliente merece la suya propia. |
@@ -136,7 +136,7 @@ un CSV a ritmo real (o a máxima velocidad en tests) por el mismo
 
 - `MotorVivo`: mantiene la ventana reciente en un `DataFrame`, calcula las features
   con `features_ventana`, estima la **degradación agregada** desde el grip
-  (`(pico observado − grip)/pico`, con la media de las cuatro ruedas) o desde la
+  (`(pico P95 − grip)/pico`, con la media de las cuatro ruedas) o desde la
   columna `degradacion` inyectada en modo seco, y proyecta esa media con
   `KalmanDegradacion` las próximas `vivo.anticipacion_vueltas` vueltas. Sin grip y
   sin columna inyectada la degradación queda en `NaN` (modo `none`, D11). No hay
@@ -145,8 +145,9 @@ un CSV a ritmo real (o a máxima velocidad en tests) por el mismo
   pendiente, aunque `KalmanDegradacion` ya expone `paso`). Si la vuelta retrocede
   (nueva sesión) se reinicia el *stint* en vez de sobrescribir la historia (B10) y
   el Welch en vivo interpola los huecos internos en lugar de concatenar muestras
-  separadas (B9). El pico robusto P95 y el reinicio por cambio de neumáticos
-  siguen pendientes (B1).
+  separadas (B9). El pico se calibra con el P95 de las primeras 5 vueltas del
+  stint y se reinicia al retroceder la vuelta o ante una subida sostenida de la
+  mediana de grip (B1); `estado()` expone `pico_grip` y `pico_fase`.
 - `LoggerVivo`: se suscribe **antes** del acondicionador (`Fuente.suscribir_crudo`)
   y vuelca el CSV **crudo** (esquema + `packetId`/`grip_*`/`degradacion`) en
   `data/vivo/`. No genera `_verdad.csv`: la verdad se recalcula en batch desde el
@@ -229,7 +230,7 @@ El servidor empuja `{tipo:"vivo", …}` cada ~100 ms; el cliente puede pedir
 - [x] El WebSocket emite tramas `tipo:"vivo"` con ventana, degradación y predicción.
 - [x] `python -m telemetria` levanta el backend integrado y abre la GUI nativa
       PySide6 (no hay frontend compilado ni navegador).
-- [x] Suite completa en verde (**200 tests** de Python).
+- [x] Suite completa en verde (**204 tests** de Python).
 - [x] Tests de humo de la GUI (**43 tests**, `offscreen`) y extras de la Etapa 2
       §3.2 (dispersión/correlación) y §3.5 (fallo de sensores) cerrados.
 - [ ] Validación visual fluida con ventanas largas (requiere la GUI con pantalla
@@ -277,7 +278,9 @@ El servidor empuja `{tipo:"vivo", …}` cada ~100 ms; el cliente puede pedir
     el filtro **incremental**, la predicción por rueda y el `R` ampliado en la
     vuelta parcial (B4/B5) siguen pendientes. Sí están `bus.ultimas` con `islice`
     (B5), el Welch en vivo con interpolación de huecos internos (B9) y el
-    reinicio del *stint* al retroceder la vuelta (B10).
+    reinicio del *stint* al retroceder la vuelta (B10). El pico robusto (B1) sí
+    quedó implementado en Fase 3: P95 congelado y recalibrado por cambio de
+    neumáticos inferido de la mediana de grip.
 
 ## 8. Fuera de alcance (Etapa 4)
 

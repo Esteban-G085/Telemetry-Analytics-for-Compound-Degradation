@@ -34,10 +34,14 @@ los algoritmos científicos ni rompe los contratos existentes.
 La **Fase 2** de la misma rama pone los planes y el checklist de la revisión
 técnica al día con el código de captura en vivo (logger crudo, paquetes
 perdidos, arranque confirmado, sin fallback al proxy) y añade una prueba que
-fija que los diagnósticos llegan al estado. Tampoco cambia algoritmos: el pico
-robusto P95, el Kalman por rueda y la validación con datos reales siguen
-pendientes. El detalle está en
-[`docs/MEJORAS_Y_HOJA_DE_RUTA.md`](docs/MEJORAS_Y_HOJA_DE_RUTA.md).
+fija que los diagnósticos llegan al estado. Tampoco cambia algoritmos.
+
+La **Fase 3** corrige el pico de grip en vivo: deja de ser el máximo global y
+pasa a ser el P95 de las primeras vueltas del stint, con reinicio por cambio de
+neumáticos inferido de la mediana de grip. Aquí sí cambia la degradación
+calculada; es una corrección del cálculo, no un ajuste para mejorar métricas. El
+Kalman por rueda y la validación con datos reales siguen pendientes. El detalle
+está en [`docs/MEJORAS_Y_HOJA_DE_RUTA.md`](docs/MEJORAS_Y_HOJA_DE_RUTA.md).
 
 La Etapa 1 ya está preparada para la 3: las features se calculan **por ventana**,
 el filtro es **causal** (guarda su estado) y los parámetros de escalado quedan en
@@ -324,7 +328,7 @@ vivo. En la pestaña **En vivo**, al iniciar una captura se abre automáticament
 python -m pytest -q
 ```
 
-**200 tests** de Python en verde (incluidos 43 de humo de la GUI en modo `offscreen`).
+**204 tests** de Python en verde (incluidos 43 de humo de la GUI en modo `offscreen`).
 Cobertura por área:
 
 | Fichero | Qué cubre |

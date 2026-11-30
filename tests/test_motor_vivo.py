@@ -93,6 +93,8 @@ def test_estado_sin_datos(cfg):
     assert estado["activo"] is False
     assert estado["n"] == 0
     assert estado["prediccion"]["media"] == []
+    assert estado["pico_grip"] is None
+    assert estado["pico_fase"] == "sin_grip"
 
 
 def test_logger_escribe_esquema(tmp_path):
@@ -171,3 +173,77 @@ def test_features_no_vacias_con_ventana_2s(cfg):
     for i in range(motor.W):
         bus.publicar(_muestra(i, lap=1, grip=0.0, degradacion=0.0))
     assert motor.estado()["features"] is not None
+
+
+# --- B1: pico robusto y reiniciable ----------------------------------------
+def test_pico_robusto_ignora_spike_aislado(cfg):
+    """Un grip espurio no fija el pico de toda la sesión."""
+    bus = BusTiempoReal(max_muestras=100000)
+    motor = MotorVivo(cfg, bus, fuente="ac")
+    for i in range(200):
+        bus.publicar(_muestra(i, lap=1, grip=0.90))
+    bus.publicar(_muestra(200, lap=1, grip=1.00))  # spike aislado
+
+    estado = motor.estado()
+    assert estado["pico_fase"] == "calibrando"
+    assert estado["pico_grip"] is not None
+    assert estado["pico_grip"] < 0.92  # el P95 ignora el 1.00
+    assert estado["degradacion_media"] < 0.02
+
+
+def test_pico_se_congela_tras_cinco_vueltas(cfg):
+    """Tras calibrar, la degradación posterior no baja el pico."""
+    bus = BusTiempoReal(max_muestras=100000)
+    motor = MotorVivo(cfg, bus, fuente="ac")
+    i = 0
+    for lap in range(1, 7):
+        for _ in range(100):
+            bus.publicar(_muestra(i, lap=lap, grip=0.95))
+            i += 1
+    assert motor._pico_fijado is True
+    assert motor.estado()["pico_fase"] == "fijado"
+    pico = motor.pico
+    for _ in range(100):
+        bus.publicar(_muestra(i, lap=6, grip=0.80))
+        i += 1
+    assert motor.pico == pico
+    assert motor.estado()["degradacion_media"] > 0.0
+
+
+def test_cambio_neumaticos_reinicia_pico(cfg):
+    """Una subida sostenida de grip entre vueltas recalibra el pico (B1)."""
+    bus = BusTiempoReal(max_muestras=100000)
+    motor = MotorVivo(cfg, bus, fuente="ac")
+    i = 0
+    for lap in range(1, 7):
+        for _ in range(100):
+            bus.publicar(_muestra(i, lap=lap, grip=0.90))
+            i += 1
+    assert motor._pico_fijado is True
+
+    for _ in range(100):
+        bus.publicar(_muestra(i, lap=7, grip=0.99))  # neumáticos nuevos
+        i += 1
+    assert motor._pico_fijado is True  # todavía no se ha cerrado la vuelta
+
+    bus.publicar(_muestra(i, lap=8, grip=0.99))
+    assert motor._pico_fijado is False
+    assert motor._lap_calibracion == 8
+    assert motor.estado()["pico_fase"] == "calibrando"
+
+
+def test_retroceso_vuelta_reinicia_pico(cfg):
+    """Una nueva sesión (vuelta retrocede) descarta la calibración anterior."""
+    bus = BusTiempoReal(max_muestras=100000)
+    motor = MotorVivo(cfg, bus, fuente="ac")
+    i = 0
+    for lap in range(1, 7):
+        for _ in range(100):
+            bus.publicar(_muestra(i, lap=lap, grip=0.95))
+            i += 1
+    assert motor._pico_fijado is True
+
+    bus.publicar(_muestra(0, lap=1, grip=0.95))
+    assert motor._pico_fijado is False
+    assert motor._lap_calibracion == 1
+    assert motor.estado()["pico_fase"] == "calibrando"

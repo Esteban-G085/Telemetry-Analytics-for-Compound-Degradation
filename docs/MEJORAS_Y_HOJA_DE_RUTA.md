@@ -142,12 +142,8 @@ prueba que los diagnósticos de la captura llegan al estado expuesto por la API.
   aclara que Ridge no interviene en vivo (A4). El plan 1 ya describe F3 con
   `tyreWear` (A7) y `ritmo_hz` queda documentado como interruptor (A8).
 
-### Sigue pendiente (no implementado aquí)
+### Sigue pendiente tras la Fase 3
 
-- **B1:** pico robusto P95 y detección de cambio de neumáticos. El código usa
-  el máximo observado y solo reinicia la historia cuando la vuelta retrocede
-  (B10). Cambiaría la degradación calculada, así que requiere una decisión
-  explícita, no un ajuste silencioso.
 - **B4/B5:** Kalman por rueda, `R` ampliado en la vuelta parcial y filtro
   incremental. `_predecir` vuelve a filtrar la serie completa en cada
   `estado()`, aunque `KalmanDegradacion` ya expone `paso`.
@@ -171,3 +167,32 @@ python -m pytest -q
 Resultados: `11 passed` en el módulo en vivo y `200 passed` en la suite
 completa. La GUI sigue con 43 tests de humo; el total de Fase 1 (199) más la
 nueva prueba de diagnóstico da 200.
+
+---
+
+## Fase 3: pico robusto y reiniciable (B1)
+
+A diferencia de las dos fases anteriores, esta etapa **sí cambia un cálculo**.
+Sustituye el máximo global de grip por un P95 calibrado y añade el reinicio por
+stint. Es una corrección de la degradación estimada en vivo, no un ajuste para
+mejorar métricas: no se tocan etiquetas, modelos ni contratos REST/WS.
+
+- El pico es el percentil 95 de las muestras válidas acumuladas durante las
+  primeras 5 vueltas del stint (o hasta 20000 muestras) y se congela después.
+  Un valor espurio aislado ya no fija la degradación de toda la sesión.
+- Se recalibra cuando la vuelta retrocede (nueva sesión, B10) o cuando la mediana
+  de grip de la vuelta cerrada supera el pico en más de un 2 %. AC no publica el
+  compuesto, así que esa subida sostenida es la señal observable del cambio de
+  neumáticos.
+- `estado()` expone `pico_grip` y `pico_fase` (`sin_grip` / `calibrando` /
+  `fijado`). Sin grip la degradación sigue en `NaN` con modo `none` (D11).
+- Cuatro pruebas nuevas en `tests/test_motor_vivo.py`: spike aislado, congelación
+  tras 5 vueltas, reinicio por neumáticos y reinicio por retroceso de vuelta.
+
+Verificación: `16 passed` en `tests/test_motor_vivo.py` y `204 passed` en la
+suite completa (200 de la Fase 2 más 4 pruebas nuevas). `compileall` y
+`git diff --check` sin errores.
+
+Los valores de degradación en vivo difieren de los de la Fase 2; esa diferencia
+es el efecto esperado de la corrección. `docs/revision_telemetry_analytics.md`
+mantiene el detalle casilla por casilla y `docs/plan_etapa3.md` la decisión D6.

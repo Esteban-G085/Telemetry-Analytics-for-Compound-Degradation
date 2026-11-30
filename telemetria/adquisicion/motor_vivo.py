@@ -1,23 +1,25 @@
 """Motor de análisis en vivo y logger CSV (Etapa 3).
 
 :class:`MotorVivo` consume el :class:`~sim.fuentes.BusTiempoReal` y calcula, sin
-mirar al futuro, la **degradación agregada** desde el ``grip`` de AC (máximo
-observado) o desde la columna ``degradacion`` inyectada en modo seco, además de
-features, predicción agregada con Kalman y el espectro de Welch de la ventana.
+mirar al futuro, la **degradación agregada** desde el ``grip`` de AC (pico P95
+de las primeras vueltas del stint) o desde la columna ``degradacion`` inyectada
+en modo seco, además de features, predicción agregada con Kalman y el espectro
+de Welch de la ventana.
 
 :class:`LoggerVivo` escribe el CSV **crudo** (antes del acondicionador, para
 reprocesarlo en batch) con el esquema del proyecto y las columnas extra
 ``packetId``, ``grip_*`` y ``degradacion``.
 
-🐴: se quitaron el Kalman por rueda, la calibración P95 del pico, la detección
-de cambio de neumáticos y el ``_verdad.csv``: con una sola serie agregada basta
-para el estado y el osciloscopio de la GUI.
+🐴: se quitaron el Kalman por rueda y el ``_verdad.csv``: con una sola serie
+agregada basta para el estado y el osciloscopio de la GUI. El pico sí se
+calibra con P95 y se reinicia al cambiar de stint (B1).
 """
 
 from __future__ import annotations
 
 import csv
 import threading
+from collections import deque
 from pathlib import Path
 
 import numpy as np
@@ -46,6 +48,18 @@ def _rellenar_huecos(x: np.ndarray) -> np.ndarray | None:
     return np.interp(t, t[f], tramo[f])
 
 
+# B1: el pico se calibra con un percentil alto, no con un máximo que un valor
+# espurio puede fijar para toda la sesión. Se congela al cerrar las primeras
+# vueltas del stint y se recalibra si el grip sube de forma sostenida (neumáticos
+# nuevos) o si la vuelta retrocede (nueva sesión). AC no expone un indicador de
+# cambio de compuesto, así que la subida de grip es la única señal observable.
+PICO_PERCENTIL = 95.0
+PICO_CALIBRACION_VUELTAS = 5
+PICO_MIN_MUESTRAS = 50
+PICO_SUBIDA_NEUMATICOS = 0.02  # 2 % sobre el pico, medido en la mediana de la vuelta
+PICO_MAX_MUESTRAS = 20000
+
+
 class MotorVivo:
     def __init__(self, cfg: dict, bus: BusTiempoReal, *, fuente: str = "ac"):
         self.cfg = cfg
@@ -60,6 +74,10 @@ class MotorVivo:
         self.n = 0
         self.ultimo: dict | None = None
         self.pico = 0.0
+        self._pico_fijado = False
+        self._lap_calibracion: int | None = None
+        self._grip_calibracion: deque[float] = deque(maxlen=PICO_MAX_MUESTRAS)
+        self._grip_vuelta: deque[float] = deque(maxlen=PICO_MAX_MUESTRAS)
         self.deg_actual: dict[str, float] = {w: float("nan") for w in RUEDAS}
         self._modo = "none"
         self.lap: int | None = None
@@ -77,14 +95,48 @@ class MotorVivo:
             lap = int(lap) if lap is not None else None
             if lap is not None and self.lap is not None and lap != self.lap:
                 if lap < self.lap:
-                    # Nueva sesión/stint: se limpia la historia (neumáticos nuevos).
+                    # Nueva sesión: se limpia la historia y la calibración del pico.
                     self._por_vuelta = {}
                     self._suma = 0.0
                     self._cuenta = 0
+                    self._reiniciar_pico(lap)
                 else:
+                    self._detectar_neumaticos(lap)
                     self._cerrar_vuelta(self.lap)
+                self._grip_vuelta.clear()
             self.lap = lap
             self._actualizar_degradacion(m)
+
+    def _reiniciar_pico(self, lap: int | None) -> None:
+        """Arranca una calibración nueva (nueva sesión o neumáticos nuevos)."""
+        self.pico = 0.0
+        self._pico_fijado = False
+        self._lap_calibracion = lap
+        self._grip_calibracion.clear()
+        self._grip_vuelta.clear()
+
+    def _detectar_neumaticos(self, lap: int) -> None:
+        """Reinicia el pico si la vuelta cerrada muestra un grip mucho mayor.
+
+        AC no publica un cambio de compuesto: solo se observa una subida
+        sostenida de `tyreWear` entre vueltas. Se usa la mediana de la vuelta
+        para que un pico aislado no dispare un reinicio.
+        """
+        if (
+            not self._pico_fijado
+            or self.pico <= 0.0
+            or len(self._grip_vuelta) < PICO_MIN_MUESTRAS
+        ):
+            return
+        mediana = float(np.median(np.fromiter(self._grip_vuelta, dtype=float)))
+        if mediana > self.pico * (1.0 + PICO_SUBIDA_NEUMATICOS):
+            self._reiniciar_pico(lap)
+
+    def _pico_robusto(self) -> float:
+        if not self._grip_calibracion:
+            return 0.0
+        x = np.fromiter(self._grip_calibracion, dtype=float)
+        return float(np.percentile(x, PICO_PERCENTIL))
 
     def _actualizar_degradacion(self, m: dict) -> None:
         # ``grip = 0.0`` y NaN son centinelas de "sin señal" (modo seco/tests):
@@ -93,15 +145,42 @@ class MotorVivo:
         validos = [g for g in grips.values() if g is not None and g > 0]
         if validos:
             self._modo = "verdad"
-            self.pico = max(self.pico, max(validos))
+            self._grip_vuelta.extend(validos)
+            if not self._pico_fijado:
+                self._grip_calibracion.extend(validos)
+                if self._lap_calibracion is None:
+                    self._lap_calibracion = self.lap
+                vueltas = (
+                    self.lap - self._lap_calibracion
+                    if self.lap is not None and self._lap_calibracion is not None
+                    else 0
+                )
+                congelar = (
+                    vueltas >= PICO_CALIBRACION_VUELTAS
+                    or len(self._grip_calibracion) >= PICO_MAX_MUESTRAS
+                )
+                # Recalcular el percentil en cada muestra sería costoso a 100 Hz:
+                # se refresca al arrancar (para no dejar NaN tras un reinicio),
+                # cada 100 valores y al congelar el pico.
+                if (
+                    congelar
+                    or self.pico <= 0.0
+                    or len(self._grip_calibracion) % 100 == 0
+                ):
+                    self.pico = self._pico_robusto()
+                if congelar:
+                    self._pico_fijado = True
             for w in RUEDAS:
                 g = grips[w]
                 self.deg_actual[w] = (
                     float(np.clip((self.pico - g) / self.pico, 0.0, 1.0))
-                    if g is not None and g > 0
+                    if g is not None and g > 0 and self.pico > 0.0
                     else float("nan")
                 )
         else:
+            if self.pico > 0.0:
+                # Sin señal de grip la calibración anterior ya no es válida.
+                self._reiniciar_pico(self.lap)
             d = _num(m.get("degradacion"))
             self._modo = "verdad" if d is not None else "none"
             valor = d if d is not None else float("nan")
@@ -129,6 +208,8 @@ class MotorVivo:
             modo = self._modo
             lap = self.lap
             n = self.n
+            pico = self.pico
+            pico_fijado = self._pico_fijado
 
         degradacion = {w: _num(deg[w]) for w in RUEDAS}
         validos = [v for v in degradacion.values() if v is not None]
@@ -146,6 +227,10 @@ class MotorVivo:
             "degradacion": degradacion,
             "degradacion_media": None if media is None else round(media, 4),
             "degradacion_modo": modo,
+            "pico_grip": None if pico <= 0.0 else round(pico, 4),
+            "pico_fase": (
+                "fijado" if pico_fijado else ("calibrando" if pico > 0.0 else "sin_grip")
+            ),
             "prediccion": self._predecir(),
             "features": self._features(ventana),
             "espectro": self._espectro(ventana),

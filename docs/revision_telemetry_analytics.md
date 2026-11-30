@@ -17,7 +17,7 @@ Repositorio: `Esteban-G085/Telemetry-Analytics-for-Compound-Degradation`
 3. **Features** (batch): ventanas de 2 s con salto de 1 s. Estadísticos por rueda, trabajo de fricción, grados-segundo (umbral 90 °C) y potencia de Welch por bandas sobre el slip.
 4. **Etiqueta.** Verdad simulada, o proxy de tiempo de vuelta corregido por combustible.
 5. **Modelos.** Ridge por ventana (agregado por vuelta) y Kalman de nivel + tendencia por vuelta.
-6. **En vivo** (`MotorVivo`): degradación = `(pico − grip) / pico`, media de las cuatro ruedas por vuelta, proyección con Kalman. **Ridge no interviene.**
+6. **En vivo** (`MotorVivo`): degradación = `(pico robusto P95 − grip) / pico`, media de las cuatro ruedas por vuelta, proyección con Kalman. **Ridge no interviene.**
 
 ---
 
@@ -42,18 +42,13 @@ cambiaron.
 
 ## B. Errores y riesgos de diseño
 
-> En cada apartado, la nota *Estado* describe la situación actual en Fase 2; la
+> En cada apartado, la nota *Estado* describe la situación actual tras la Fase 3; la
 > lista de debajo reproduce el diagnóstico original y está redactada en su
 > tiempo verbal.
 
 ### Prioridad alta
 
-**B1. El `pico` del grip es frágil.** *Sigue pendiente.* El código usa
-`pico = max(pico, max(validos))`: no hay P95 ni detección de cambio de
-neumáticos. Solo se limpia la historia cuando la vuelta retrocede (B10).
-- El grip llega crudo: no está en `canales_filtrables()` ni en `canales_fisicos()`, así que pasa sin filtro, sin detección de outliers y con la decimación sin antialias.
-- `pico = max(pico, grip)` nunca baja ni se reinicia al cambiar neumáticos. Un valor espurio fija el pico y sesga toda la sesión hacia una degradación mayor.
-- Sugerencia: pico robusto (percentil alto de las primeras vueltas o de una ventana) y reinicio por stint.
+**B1. Pico robusto y reinicio de stint.** *Resuelto en código.* El pico es el P95 de la calibración acumulada en las primeras 5 vueltas (`PICO_CALIBRACION_VUELTAS`) o hasta 20000 muestras; se congela y se recalibra si la mediana de la vuelta cerrada sube >2 % (`PICO_SUBIDA_NEUMATICOS`) o si la vuelta retrocede. Un espurio aislado no fija el pico. El grip sigue crudo en el flujo actual (sin filtro/antialias dedicado); si hace falta endurecerlo, es una tarea aparte.
 
 **B2. Paquetes perdidos sin detectar.** *Resuelto.* `FuenteVivo._siguiente`
 cuenta los saltos de `packetId` y mide `fs_medida`; `VivoSesion.estado()` expone
@@ -130,9 +125,10 @@ inicializa cada canal con `sosfilt_zi` en la primera muestra.
 - **Cobertura de Kalman = 1.00.** *Sigue pendiente.* En la simulación la etiqueta
   casi no tiene ruido, así que el 1.00 no dice mucho. Sugerencia: calibrar `R`
   con el error del proxy (MAE 0.027), sin tocar la etiqueta para mejorar cifras.
-- **Plan 3.** *Resuelto en Fase 2.* La tabla de decisiones ya no tiene el `**`
-  suelto en D10 (ahora describe la GUI nativa) y D6/D7/§3.3/§7 se alinearon con
-  el código: sin P95, sin Kalman incremental, sin `_verdad.csv`.
+- **Plan 3.** *Resuelto en Fase 2, actualizado en Fase 3.* La tabla de decisiones
+  ya no tiene el `**` suelto en D10 (ahora describe la GUI nativa) y D6/D7/§3.3/§7
+  se alinearon con el código: sin Kalman incremental, sin `_verdad.csv`. El P95
+  que la Fase 2 dejaba pendiente quedó implementado en B1.
 - **Tests que faltan.** *Resueltos.* `test_captura_cruda_reprocesable_en_batch`
   (logger → batch), `test_ac_cuenta_paquetes_perdidos` y
   `test_estado_refleja_diagnostico_no_cero` (pérdida de paquetes),
@@ -140,7 +136,7 @@ inicializa cada canal con `sosfilt_zi` en la primera muestra.
 
 ---
 
-## D. Hipótesis resueltas o confirmadas en Fase 2
+## D. Hipótesis resueltas o confirmadas (Fases 2 y 3)
 
 1. **`features` casi siempre `None` en modo seco.** *Resuelta.* La causa era
    una ventana de 6 s con muestras NaN; con `vivo.ventana_s = 2.0` y el Welch
@@ -155,6 +151,10 @@ inicializa cada canal con `sosfilt_zi` en la primera muestra.
 4. **Doble filtrado al reprocesar capturas** (A1). *Resuelta en código* al
    registrar la fila cruda: el batch aplica un solo filtro (plan 3 §7.9). Medir
    la ganancia con una captura real sigue siendo trabajo de la sección C.
+ 5. **Pico frágil del grip** (B1). *Corregida en Fase 3.* El máximo global se
+    sustituye por el P95 de las primeras vueltas del stint y se reinicia por
+    cambio de neumáticos inferido de la mediana de grip. Cuatro pruebas fijan el
+    comportamiento; la degradación calculada en vivo cambia respecto a la Fase 2.
 
 ---
 
@@ -165,7 +165,7 @@ inicializa cada canal con `sosfilt_zi` en la primera muestra.
 3. ✅ **Decimación con timestamps reales (A2)** e inicialización del filtro (B7).
 4. ✅ **Fallback al proxy (A3):** se eliminó la afirmación del plan y quedó como decisión D11 (`NaN`, modo `none`).
 5. ✅ **Documentación (A4, A6, A7, A8, plan 3).** Corregida en Fase 2.
-6. ⬜ **Pico robusto y reiniciable (B1).** Siguiente candidato de código: P95 y cambio de neumáticos, con justificación separada porque cambia la degradación calculada.
+6. ✅ **Pico robusto y reiniciable (B1).** P95 con congelado tras 5 vueltas, reinicio por retroceso de vuelta o por subida sostenida de la mediana entre vueltas. Los valores de degradación cambian respecto al máximo observado.
 7. ⬜ **Kalman por rueda e incremental (B4/B5)** y **validación con datos reales (C)**.
 
 ---
@@ -180,7 +180,7 @@ inicializa cada canal con `sosfilt_zi` en la primera muestra.
 - [x] A6 — Ventana de features en vivo unificada en 2 s
 - [x] A7 — Plan 1 actualizado: F3 expone `tyreWear` como grip
 - [x] A8 — `ritmo_hz` documentado como interruptor
-- [ ] B1 — Pico del grip robusto (P95) y reinicio por cambio de neumáticos
+- [x] B1 — Pico del grip robusto (P95) y reinicio por cambio de neumáticos
 - [x] B2 — `packetId` perdidos contados y expuestos en `estado()`
 - [x] B3 — Suscriptores del bus y crudos protegidos
 - [ ] B4 — Kalman por rueda o con `R` ajustado en la vuelta parcial
@@ -196,4 +196,4 @@ inicializa cada canal con `sosfilt_zi` en la primera muestra.
 
 > Las casillas marcadas en Fase 2 no implican cambios de algoritmos: el único
 > código nuevo es una prueba que fija que los diagnósticos de captura llegan al
-> estado. B1, B4/B5 y la validación con datos reales siguen abiertos.
+> estado. B4/B5 y la validación con datos reales siguen abiertos.
