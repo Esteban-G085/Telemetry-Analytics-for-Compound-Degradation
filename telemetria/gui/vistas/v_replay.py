@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from bisect import bisect_left
 
+import numpy as np
 import pyqtgraph as pg
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
@@ -738,12 +739,20 @@ class VistaReplay(VistaBase):
                 presupuesto_puntos(self.grafico.width(), factor=2),
             )
             x_dibujado = [t_recorte[i] for i in indices]
-            self.curva_limpia.setData(x_dibujado, dibujadas[nombre_canal])
+            y_dibujado = np.asarray(dibujadas[nombre_canal], dtype=float)
+            mask = np.isfinite(y_dibujado)
+            if mask.any():
+                self.curva_limpia.setData(np.array(x_dibujado)[mask], y_dibujado[mask])
+            else:
+                self.curva_limpia.clear()
 
             if crudo_valores:
-                self.curva_cruda.setData(
-                    x_dibujado, [crudo_valores[i] for i in indices]
-                )
+                y_crudo = np.asarray([crudo_valores[i] for i in indices], dtype=float)
+                mask_crudo = np.isfinite(y_crudo)
+                if mask_crudo.any():
+                    self.curva_cruda.setData(np.array(x_dibujado)[mask_crudo], y_crudo[mask_crudo])
+                else:
+                    self.curva_cruda.clear()
             else:
                 self.curva_cruda.clear()
 
@@ -755,7 +764,13 @@ class VistaReplay(VistaBase):
                     xs.append(x_dibujado[j])
                     ys.append(dibujadas[nombre_canal][j])
             if xs:
-                self.puntos_outlier.setData(xs, ys)
+                xs_arr = np.asarray(xs, dtype=float)
+                ys_arr = np.asarray(ys, dtype=float)
+                mask_out = np.isfinite(xs_arr) & np.isfinite(ys_arr)
+                if mask_out.any():
+                    self.puntos_outlier.setData(xs_arr[mask_out], ys_arr[mask_out])
+                else:
+                    self.puntos_outlier.clear()
             else:
                 self.puntos_outlier.clear()
 
@@ -764,19 +779,29 @@ class VistaReplay(VistaBase):
                 f"{etiqueta_canal(nombre_canal)} · {datos.get('sesion', '?')}"
             )
             self._actualizar_eje_detalle(nombre_canal)
-            self.contexto_detalle.establecer_datos(
-                x_dibujado,
-                dibujadas[nombre_canal],
-                unidad="s",
-                series=[crudo_valores] if crudo_valores else [],
-            )
-            series_cursor = {"Filtrada": dibujadas[nombre_canal]}
+            y_limpio_clean = np.asarray(dibujadas[nombre_canal], dtype=float)
+            mask_limpio = np.isfinite(y_limpio_clean)
+            x_limpio_clean = np.array(x_dibujado)[mask_limpio]
+            y_limpio_clean = y_limpio_clean[mask_limpio]
+
+            y_crudo_clean = None
             if crudo_valores:
-                series_cursor["Original"] = [
-                    crudo_valores[i] for i in indices
-                ]
+                y_crudo_arr = np.asarray([crudo_valores[i] for i in indices], dtype=float)
+                mask_crudo = np.isfinite(y_crudo_arr)
+                if mask_crudo.any():
+                    y_crudo_clean = y_crudo_arr[mask_crudo]
+
+            self.contexto_detalle.establecer_datos(
+                x_limpio_clean.tolist(),
+                y_limpio_clean.tolist(),
+                unidad="s",
+                series=[y_crudo_clean.tolist()] if y_crudo_clean is not None else [],
+            )
+            series_cursor = {"Filtrada": y_limpio_clean.tolist()}
+            if y_crudo_clean is not None:
+                series_cursor["Original"] = y_crudo_clean.tolist()
             self._cursor_detalle.establecer_datos(
-                x_dibujado,
+                x_limpio_clean.tolist(),
                 series_cursor,
                 unidades={
                     nombre: unidad_canal(nombre_canal) for nombre in series_cursor

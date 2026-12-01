@@ -418,11 +418,11 @@ class ContextoZoom(QWidget):
 
     def _modo_mover(self) -> None:
         self._grafico.plotItem.vb.setMouseMode(pg.ViewBox.PanMode)
-        self.btn_region.setChecked(False)
+        self.barra.btn_region.setChecked(False)
 
     def _modo_region(self) -> None:
         self._grafico.plotItem.vb.setMouseMode(pg.ViewBox.RectMode)
-        self.btn_mover.setChecked(False)
+        self.barra.btn_mover.setChecked(False)
 
     def _auto_y(self, activado: bool) -> None:
         self._grafico.plotItem.vb.enableAutoRange(axis="y", enable=activado)
