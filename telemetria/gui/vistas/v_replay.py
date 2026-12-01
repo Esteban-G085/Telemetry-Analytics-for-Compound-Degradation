@@ -15,6 +15,7 @@ import numpy as np
 import pyqtgraph as pg
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
+    QButtonGroup,
     QCheckBox,
     QComboBox,
     QFrame,
@@ -24,7 +25,9 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QPushButton,
+    QToolButton,
     QVBoxLayout,
+    QWidget,
 )
 
 from telemetria.gui.cliente_api import ApiClient
@@ -57,6 +60,15 @@ PRESETS: dict[str, tuple[str, ...]] = {
     ),
 }
 
+# Senales de control (acelerador, freno, etc.): se dibujan como escalones para
+# evitar segmentos verticales artificiales entre muestras.
+SENALES_CONTROL = {"throttle", "brake", "gear"}
+
+
+def _es_senal_control(canal: str) -> bool:
+    """Indica si un canal es de control y debe dibujarse como escalon."""
+    return canal in SENALES_CONTROL or canal.startswith(("throttle", "brake"))
+
 
 class VistaReplay(VistaBase):
     """Panel de replay con detalle de señal y comparador multi-señal."""
@@ -75,6 +87,8 @@ class VistaReplay(VistaBase):
         self._x_dibujado: list[float] = []
         self._y_dibujado: dict[str, list] = {}
         self._redibujando = False
+        self.escalas_independientes = False
+        self._curva_es_control: dict[str, bool] = {}
         self._construir_ui()
         self._cursor_comparar = CursorGrafico(self.grafico_comparar)
         self._cursor_detalle = CursorGrafico(self.grafico)
@@ -138,12 +152,28 @@ class VistaReplay(VistaBase):
         lay.addWidget(self.combo_lap)
 
         self.combo_canal = QComboBox()
-        self.combo_canal.setMinimumWidth(220)
+        self.combo_canal.setMinimumWidth(200)
         lay.addWidget(QLabel("Señal:"))
         lay.addWidget(self.combo_canal)
 
         self.btn_cargar = QPushButton("Cargar vuelta")
         lay.addWidget(self.btn_cargar)
+        lay.addSpacing(12)
+
+        lay.addWidget(QLabel("Comparar:"))
+        self.btn_preset_group = QButtonGroup(self)
+        self.btn_preset_group.setExclusive(False)
+        for nombre in PRESETS:
+            btn = QToolButton()
+            btn.setText(nombre)
+            btn.setCheckable(True)
+            btn.setToolTip(
+                "Selecciona varias senales habituales de una vez. "
+                "Tambien puedes marcarlas una a una en la lista de abajo."
+            )
+            btn.clicked.connect(lambda _, n=nombre: self._aplicar_preset_chip(n))
+            self.btn_preset_group.addButton(btn)
+            lay.addWidget(btn)
         lay.addStretch()
         grp_controles.setLayout(lay)
         layout.addWidget(grp_controles)
@@ -152,22 +182,8 @@ class VistaReplay(VistaBase):
         grp_comparar = QGroupBox("Comparar señales de la vuelta")
         lay_c = QVBoxLayout()
 
-        lay_preset = QHBoxLayout()
-        self.combo_preset = QComboBox()
-        self.combo_preset.addItem("Elegir combinación...")
-        self.combo_preset.addItems(PRESETS)
-        self.combo_preset.setCurrentText("Acelerador + freno")
-        self.combo_preset.setToolTip(
-            "Selecciona varias señales habituales de una vez. También puedes "
-            "marcarlas una a una en la lista."
-        )
-        lay_preset.addWidget(QLabel("Atajo:"))
-        lay_preset.addWidget(self.combo_preset)
-        lay_preset.addStretch()
-        lay_c.addLayout(lay_preset)
-
         self.lista_comparar = QListWidget()
-        self.lista_comparar.setMaximumHeight(120)
+        self.lista_comparar.setMaximumHeight(70)
         self.lista_comparar.setToolTip(
             "Marca las señales que quieres dibujar juntas."
         )
@@ -186,14 +202,23 @@ class VistaReplay(VistaBase):
         self.chk_diferencia = QCheckBox("Diferencia A − B")
         self.chk_diferencia.setToolTip(tooltip("diferencia"))
 
+        self.chk_escalas_indep = QCheckBox("Escalas independientes")
+        self.chk_escalas_indep.setToolTip(
+            "Cada senal usa su propio rango vertical (se normaliza a 0-1 para "
+            "dibujar; la leyenda conserva el rango original)."
+        )
+        self.chk_escalas_indep.toggled.connect(self._toggle_escalas_independientes)
+
         self.btn_encuadrar = QPushButton("Ver toda la vuelta")
         self.btn_encuadrar.setToolTip(tooltip("encuadrar"))
 
         lay_opciones = QHBoxLayout()
+        lay_opciones.setSpacing(10)
         for control in (
             self.chk_normalizar,
             self.chk_progreso,
             self.chk_diferencia,
+            self.chk_escalas_indep,
             self.btn_encuadrar,
         ):
             lay_opciones.addWidget(control)
@@ -207,7 +232,7 @@ class VistaReplay(VistaBase):
         self.grafico_comparar.setTitle("Comparador (elige señales)")
         self._leyenda_comparar = self.grafico_comparar.addLegend()
         self.grafico_comparar.setToolTip(tooltip("cursor"))
-        self.grafico_comparar.setMinimumHeight(300)
+        self.grafico_comparar.setMinimumHeight(280)
         lay_c.addWidget(self.grafico_comparar)
 
         self.lbl_puntos = QLabel("Puntos dibujados: —")
@@ -242,10 +267,12 @@ class VistaReplay(VistaBase):
         )
         self.grafico.addItem(self.puntos_outlier)
         self.grafico.addLegend()
-        self.grafico.setMinimumHeight(350)
+        self.grafico.setMinimumHeight(320)
 
-        grp_grafico = QGroupBox("Detalle de una señal")
+        grp_grafico = QGroupBox("Detalle de una senal")
         lay_g = QVBoxLayout()
+        lay_g.setContentsMargins(8, 8, 8, 8)
+        lay_g.setSpacing(4)
         lay_g.addWidget(self.grafico)
         self.contexto_detalle = ContextoZoom(self.grafico, rotulo="Viendo")
         lay_g.addWidget(self.contexto_detalle)
@@ -254,8 +281,10 @@ class VistaReplay(VistaBase):
 
         grp_calidad = QGroupBox("Calidad de la vuelta")
         lay_k = QHBoxLayout()
+        lay_k.setContentsMargins(8, 8, 8, 8)
+        lay_k.setSpacing(8)
         caja_validas, self.lbl_muestras_validas = self._tarjeta(
-            "Muestras válidas", tooltip("vuelta")
+            "Muestras validas", tooltip("vuelta")
         )
         caja_descartadas, self.lbl_descartadas = self._tarjeta(
             "Descartadas", tooltip("outlier")
@@ -264,7 +293,9 @@ class VistaReplay(VistaBase):
             "Calidad (%)", tooltip("calidad")
         )
         for caja in (caja_validas, caja_descartadas, caja_calidad):
+            caja.setFixedHeight(56)
             lay_k.addWidget(caja)
+        lay_k.addStretch()
         grp_calidad.setLayout(lay_k)
         layout.addWidget(grp_calidad)
 
@@ -281,12 +312,12 @@ class VistaReplay(VistaBase):
         self.combo_lap.currentIndexChanged.connect(self._cargar_comparacion)
         self.combo_canal.currentIndexChanged.connect(self._cargar_vuelta)
 
-        self.combo_preset.currentTextChanged.connect(self._aplicar_preset)
         self.lista_comparar.itemChanged.connect(self._on_comparacion_cambiada)
         self.chk_normalizar.toggled.connect(self._cargar_comparacion)
         self.chk_normalizar.toggled.connect(self._al_cambiar_normalizacion)
         self.chk_progreso.toggled.connect(self._actualizar_eje_comparacion)
         self.chk_diferencia.toggled.connect(self._actualizar_diferencia)
+        self.chk_escalas_indep.toggled.connect(self._cargar_comparacion)
         self.btn_encuadrar.clicked.connect(self._encuadrar_comparacion)
         self.grafico_comparar.plotItem.vb.sigRangeChanged.connect(
             self._al_cambiar_rango_comparacion
@@ -344,7 +375,7 @@ class VistaReplay(VistaBase):
             self.lista_comparar.addItem(item)
         self.lista_comparar.blockSignals(False)
 
-        self._aplicar_preset(self.combo_preset.currentText())
+        self._aplicar_preset("Acelerador + freno")
         if self._laps:
             self._cargar_vuelta()
 
@@ -363,6 +394,22 @@ class VistaReplay(VistaBase):
             )
         self.lista_comparar.blockSignals(False)
         self._cargar_comparacion()
+        # Marcar el chip correspondiente si el preset coincide exactamente.
+        for btn in self.btn_preset_group.buttons():
+            btn.setChecked(btn.text() == nombre)
+
+    def _aplicar_preset_chip(self, nombre: str) -> None:
+        """Aplica un preset desde un boton chip de la fila superior."""
+        self._aplicar_preset(nombre)
+        # Marcar/desmarcar el chip correspondiente
+        for btn in self.btn_preset_group.buttons():
+            btn.setChecked(btn.text() == nombre)
+
+    def _toggle_escalas_independientes(self, activado: bool) -> None:
+        """Activa/desactiva escalas independientes por senal."""
+        self.escalas_independientes = activado
+        if self._series_comparar:
+            self._redibujar_curvas_comparar()
 
     def _on_comparacion_cambiada(self, _item: QListWidgetItem | None = None) -> None:
         self._cargar_comparacion()
@@ -413,8 +460,11 @@ class VistaReplay(VistaBase):
     # 🐴: un solo sitio para ejes, minimapa y encuadre del comparador: antes
     # _dibujar_comparacion y _actualizar_eje_comparacion repetían lo mismo.
     def _etiquetas_ejes_comparar(self, canales) -> None:
+        normalizar = self.chk_normalizar.isChecked() or self.escalas_independientes
         self.grafico_comparar.setLabel(
-            "left", self._etiqueta_y(list(canales), self.chk_normalizar.isChecked())
+            "left",
+            self._etiqueta_y(list(canales), normalizar)
+            + (" · escala por senal" if self.escalas_independientes else ""),
         )
         self.grafico_comparar.setLabel(
             "bottom",
@@ -446,6 +496,7 @@ class VistaReplay(VistaBase):
                 self._leyenda_comparar.removeItem(curva)
             self.grafico_comparar.removeItem(curva)
         self._curvas_comparar.clear()
+        self._curva_es_control.clear()
         self._series_comparar.clear()
         self._y_comparar_visible.clear()
         self._rangos_comparar.clear()
@@ -503,7 +554,7 @@ class VistaReplay(VistaBase):
 
     def _y_para_comparar(self, canal: str) -> list[float]:
         valores = self._series_comparar.get(canal, [])
-        if self.chk_normalizar.isChecked():
+        if self.chk_normalizar.isChecked() or self.escalas_independientes:
             return self._normalizar(valores)
         return [float(v) if v is not None else 0.0 for v in valores]
 
@@ -547,10 +598,25 @@ class VistaReplay(VistaBase):
             )
             self._x_dibujado = x_reducido
             for canal, curva in self._curvas_comparar.items():
-                self._y_dibujado[canal] = [
+                y_vals = [
                     self._y_comparar_visible[canal][ini + i] for i in indices
                 ]
-                curva.setData(self._x_dibujado, self._y_dibujado[canal])
+                if self._curva_es_control.get(canal, False):
+                    # Efecto escalon manual: duplicar cada X (salvo el ultimo)
+                    # con el siguiente X para que la curva suba/baje en vertical
+                    # solo en los puntos de cambio, sin segmentos diagonales.
+                    x_step, y_step = [], []
+                    for j in range(len(x_reducido) - 1):
+                        x_step.extend([x_reducido[j], x_reducido[j + 1]])
+                        y_step.extend([y_vals[j], y_vals[j]])
+                    x_step.append(x_reducido[-1])
+                    y_step.append(y_vals[-1])
+                    self._x_dibujado = x_step
+                    self._y_dibujado[canal] = y_step
+                    curva.setData(x_step, y_step)
+                else:
+                    self._y_dibujado[canal] = y_vals
+                    curva.setData(self._x_dibujado, y_vals)
 
             self.lbl_puntos.setText(
                 f"Puntos dibujados: {len(self._x_dibujado)} · "
@@ -677,6 +743,7 @@ class VistaReplay(VistaBase):
                 name=self._nombre_serie(canal, normalizar),
             )
             self._curvas_comparar[canal] = curva
+            self._curva_es_control[canal] = _es_senal_control(canal)
 
         self._etiquetas_ejes_comparar(canales)
         self.grafico_comparar.setTitle(
@@ -738,8 +805,25 @@ class VistaReplay(VistaBase):
                 {nombre_canal: valores},
                 presupuesto_puntos(self.grafico.width(), factor=2),
             )
-            x_dibujado = [t_recorte[i] for i in indices]
-            y_dibujado = np.asarray(dibujadas[nombre_canal], dtype=float)
+            x_original = [t_recorte[i] for i in indices]
+            y_limpio_arr = np.asarray(dibujadas[nombre_canal], dtype=float)
+
+            # Senales de control (acelerador, freno) se dibujan como escalones
+            # para evitar segmentos verticales artificiales entre muestras.
+            es_control = _es_senal_control(nombre_canal)
+            if es_control:
+                x_step, y_step = [], []
+                for j in range(len(x_original) - 1):
+                    x_step.extend([x_original[j], x_original[j + 1]])
+                    y_step.extend([y_limpio_arr[j], y_limpio_arr[j]])
+                x_step.append(x_original[-1])
+                y_step.append(y_limpio_arr[-1])
+                x_dibujado = x_step
+                y_dibujado = np.asarray(y_step)
+            else:
+                x_dibujado = x_original
+                y_dibujado = y_limpio_arr
+
             mask = np.isfinite(y_dibujado)
             if mask.any():
                 self.curva_limpia.setData(np.array(x_dibujado)[mask], y_dibujado[mask])
@@ -747,10 +831,16 @@ class VistaReplay(VistaBase):
                 self.curva_limpia.clear()
 
             if crudo_valores:
-                y_crudo = np.asarray([crudo_valores[i] for i in indices], dtype=float)
-                mask_crudo = np.isfinite(y_crudo)
+                y_crudo_arr = np.asarray([crudo_valores[i] for i in indices], dtype=float)
+                if es_control:
+                    yc_step = []
+                    for j in range(len(y_crudo_arr) - 1):
+                        yc_step.extend([y_crudo_arr[j], y_crudo_arr[j]])
+                    yc_step.append(y_crudo_arr[-1])
+                    y_crudo_arr = np.asarray(yc_step)
+                mask_crudo = np.isfinite(y_crudo_arr)
                 if mask_crudo.any():
-                    self.curva_cruda.setData(np.array(x_dibujado)[mask_crudo], y_crudo[mask_crudo])
+                    self.curva_cruda.setData(np.array(x_dibujado)[mask_crudo], y_crudo_arr[mask_crudo])
                 else:
                     self.curva_cruda.clear()
             else:
@@ -761,8 +851,8 @@ class VistaReplay(VistaBase):
             for i in outliers.get(nombre_canal, []):
                 j = posiciones.get(int(i))
                 if j is not None:
-                    xs.append(x_dibujado[j])
-                    ys.append(dibujadas[nombre_canal][j])
+                    xs.append(x_original[j])
+                    ys.append(y_limpio_arr[j])
             if xs:
                 xs_arr = np.asarray(xs, dtype=float)
                 ys_arr = np.asarray(ys, dtype=float)
@@ -781,7 +871,7 @@ class VistaReplay(VistaBase):
             self._actualizar_eje_detalle(nombre_canal)
             y_limpio_clean = np.asarray(dibujadas[nombre_canal], dtype=float)
             mask_limpio = np.isfinite(y_limpio_clean)
-            x_limpio_clean = np.array(x_dibujado)[mask_limpio]
+            x_limpio_clean = np.array(x_original)[mask_limpio]
             y_limpio_clean = y_limpio_clean[mask_limpio]
 
             y_crudo_clean = None

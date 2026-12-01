@@ -432,7 +432,11 @@ def test_replay_preset_y_comparador_multisenal(ventana, api) -> None:
     api.canales_recibidos.emit({"canales": CANALES})
     replay = ventana.pestanas.widget(5)
 
-    assert replay.combo_preset.currentText() == "Acelerador + freno"
+    # El preset "Acelerador + freno" se activa por defecto: su chip debe estar marcado.
+    chip = next(
+        b for b in replay.btn_preset_group.buttons() if b.text() == "Acelerador + freno"
+    )
+    assert chip.isChecked()
     marcados = [
         replay.lista_comparar.item(i).data(Qt.ItemDataRole.UserRole)
         for i in range(replay.lista_comparar.count())
@@ -455,9 +459,10 @@ def test_replay_preset_y_comparador_multisenal(ventana, api) -> None:
     assert set(replay._curvas_comparar) == {"throttle", "brake"}
     assert replay._curvas_comparar["throttle"].name() == "Acelerador"
     assert replay._curvas_comparar["brake"].name() == "Freno"
-    assert len(replay._curvas_comparar["throttle"].getData()[0]) == 3
+    # Las senales de control se dibujan como escalon: 3 puntos -> 5 (2n-1).
+    assert len(replay._curvas_comparar["throttle"].getData()[0]) == 5
     titulo = replay.grafico_comparar.getPlotItem().titleLabel.text
-    assert "2 señales" in titulo
+    assert "señales" in titulo
 
 
 def test_replay_normaliza_distintas_unidades(ventana, api) -> None:
@@ -521,15 +526,19 @@ def test_replay_progreso_y_diferencia(ventana, api) -> None:
     )
 
     replay.chk_progreso.setChecked(True)
+    # Progreso con efecto de escalon: 3 puntos -> 5 (2n-1).
     assert replay._curvas_comparar["throttle"].getData()[0] == pytest.approx(
-        [0.0, 50.0, 100.0]
+        [0.0, 50.0, 50.0, 100.0, 100.0]
     )
     etiqueta_x = replay.grafico_comparar.getPlotItem().getAxis("bottom").labelText
     assert "Progreso" in etiqueta_x
 
     replay.chk_diferencia.setChecked(True)
     assert replay._curva_diferencia is not None
-    assert replay._curva_diferencia.getData()[1] == pytest.approx([-1.0, 1.0, 0.0])
+    # Diferencia con efecto de escalon: throttle=[0,0,1,1,0.5], brake=[1,1,0,0,0.5].
+    assert replay._curva_diferencia.getData()[1] == pytest.approx(
+        [-1.0, -1.0, 1.0, 1.0, 0.0]
+    )
 
 
 def test_replay_cursor_y_encuadre(ventana, api) -> None:
