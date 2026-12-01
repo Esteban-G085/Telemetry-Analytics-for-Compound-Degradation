@@ -6,6 +6,7 @@
   - ``GET  /api/vivo/ventana``  ultimas N muestras (osciloscopio)
   - ``GET  /api/vivo/sesiones`` CSV disponibles para el modo seco
   - ``POST /api/vivo/cargar``   procesa una captura y la deja activa para predecir
+  - ``POST /api/vivo/cerrar-vuelta`` cierra la vuelta actual en el motor
 """
 
 from __future__ import annotations
@@ -55,6 +56,17 @@ async def iniciar(
 @router.post("/detener")
 async def detener(vivo: VivoSesion = Depends(vivo_actual)) -> dict:
     return await run_in_threadpool(vivo.detener)
+
+
+@router.post("/cerrar-vuelta")
+async def cerrar_vuelta(vivo: VivoSesion = Depends(vivo_actual)) -> dict:
+    """Cierra la vuelta actual en el motor."""
+    resultado = await run_in_threadpool(vivo.cerrar_vuelta)
+    if resultado is None:
+        raise HTTPException(
+            status_code=422, detail="No hay captura activa para cerrar vuelta"
+        )
+    return resultado
 
 
 @router.get("/estado")

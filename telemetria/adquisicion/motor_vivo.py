@@ -100,6 +100,7 @@ class MotorVivo:
         self.deg_actual: dict[str, float] = {w: float("nan") for w in RUEDAS}
         self._modo = "none"
         self.lap: int | None = None
+        self._current_time_prev: float | None = None
         self._por_vuelta: dict[int, float] = {}
         self._por_vuelta_rueda: dict[str, dict[int, float]] = {w: {} for w in RUEDAS}
         self._n_por_vuelta: dict[int, int] = {}
@@ -116,6 +117,10 @@ class MotorVivo:
             self.ultimo = m
             lap = m.get("lap")
             lap = int(lap) if lap is not None else None
+            current_time = m.get("currentTime")
+            current_time = float(current_time) if current_time is not None else None
+
+            cierre_por_lap = False
             if lap is not None and self.lap is not None and lap != self.lap:
                 if lap < self.lap:
                     # Nueva sesión: historia, filtros y calibración del pico.
@@ -125,8 +130,25 @@ class MotorVivo:
                     # posteriores no debe volver a ingestar esa vuelta vieja.
                     self._cerrar_vuelta(self.lap)
                     self._detectar_neumaticos(lap)
+                cierre_por_lap = True
                 self._grip_vuelta.clear()
+            elif (
+                current_time is not None
+                and self._current_time_prev is not None
+                and current_time > 1.0
+                and self._current_time_prev > 5.0
+                and current_time < self._current_time_prev * 0.5
+            ):
+                # currentTime se reinicio (cruce de linea de meta) aunque lap
+                # no cambiara: cerrar la vuelta en curso.
+                lap_cerrar = self.lap if self.lap is not None else 1
+                self._cerrar_vuelta(lap_cerrar)
+                self._detectar_neumaticos(lap_cerrar + 1)
+                self.lap = lap_cerrar + 1
+                self._grip_vuelta.clear()
+
             self.lap = lap
+            self._current_time_prev = current_time
             self._actualizar_degradacion(m)
 
     def _reiniciar_historia(self, lap: int | None) -> None:
@@ -141,6 +163,7 @@ class MotorVivo:
         self._filtro = None
         self._filtro_ruedas = {w: None for w in RUEDAS}
         self._n_filtrados = 0
+        self._current_time_prev = None
         self._reiniciar_pico(lap)
 
     def _reiniciar_pico(self, lap: int | None) -> None:
@@ -150,6 +173,7 @@ class MotorVivo:
         self._lap_calibracion = lap
         self._grip_calibracion.clear()
         self._grip_vuelta.clear()
+        self._current_time_prev = None
 
     def _paso_filtro(self, estado: dict | None, obs: float, r: float | None = None) -> dict:
         """Avanza el Kalman una vuelta sin mutar el estado recibido."""
@@ -266,6 +290,19 @@ class MotorVivo:
         self._cuenta = 0
         self._suma_rueda = {w: 0.0 for w in RUEDAS}
         self._cuenta_rueda = {w: 0 for w in RUEDAS}
+
+    def cerrar_vuelta_actual(self) -> int | None:
+        """Cierra la vuelta en curso y devuelve su numero, o None si no hay vuelta."""
+        with self._lock:
+            if self.lap is None:
+                return None
+            lap_cerrada = self.lap
+            self._cerrar_vuelta(lap_cerrada)
+            self._detectar_neumaticos(lap_cerrada + 1)
+            self.lap = lap_cerrada + 1
+            self._grip_vuelta.clear()
+            self._current_time_prev = None
+            return lap_cerrada
 
     # --- estado ---
     def estado(self) -> dict:

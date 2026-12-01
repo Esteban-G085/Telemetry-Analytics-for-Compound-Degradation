@@ -179,8 +179,16 @@ class VistaVivo(VistaBase):
         self.btn_iniciar = QPushButton("Iniciar captura")
         self.btn_detener = QPushButton("Detener captura")
         self.btn_detener.setEnabled(False)
+        self.btn_cerrar_vuelta = QPushButton("Cerrar vuelta")
+        self.btn_cerrar_vuelta.setEnabled(False)
+        self.btn_cerrar_vuelta.setToolTip(
+            "Cierra la vuelta en curso y avanza el contador de vueltas. "
+            "Usar solo si el lap no cambia automaticamente (por ejemplo, si "
+            "AC no reporta completedLaps)."
+        )
         lay.addWidget(self.btn_iniciar)
         lay.addWidget(self.btn_detener)
+        lay.addWidget(self.btn_cerrar_vuelta)
         lay.addStretch()
         grp_control.setLayout(lay)
         layout.addWidget(grp_control)
@@ -260,6 +268,7 @@ class VistaVivo(VistaBase):
     def _conectar_senales(self) -> None:
         self.btn_iniciar.clicked.connect(self._iniciar_captura)
         self.btn_detener.clicked.connect(self._detener_captura)
+        self.btn_cerrar_vuelta.clicked.connect(self._cerrar_vuelta_actual)
         self.combo_fuente.currentTextChanged.connect(self._on_cambio_fuente)
         self.btn_ver_todos.clicked.connect(self._ver_todas_las_ventanas)
         self.btn_cargar_prediccion.clicked.connect(self._cargar_en_prediccion)
@@ -268,6 +277,8 @@ class VistaVivo(VistaBase):
         self.api.error_vivo_iniciar.connect(self._on_error_iniciar)
         self.api.vivo_detenido.connect(self._on_detenido)
         self.api.error_vivo_detener.connect(self._on_error_detener)
+        self.api.vivo_cerrar_vuelta_recibido.connect(self._on_cerrar_vuelta_recibido)
+        self.api.error_vivo_cerrar_vuelta.connect(self._on_error_cerrar_vuelta)
         self.api.vivo_estado_recibido.connect(self._mostrar_estado)
         self.api.error_vivo_estado.connect(self._on_error_estado)
         self.api.vivo_cargado.connect(self._on_captura_cargada)
@@ -307,6 +318,7 @@ class VistaVivo(VistaBase):
     def _on_iniciado(self, datos: dict) -> None:
         self.btn_iniciar.setEnabled(False)
         self.btn_detener.setEnabled(True)
+        self.btn_cerrar_vuelta.setEnabled(True)
         self.lbl_estado.setText("Captura iniciada.")
         if isinstance(datos, dict):
             self._actualizar_captura(datos)
@@ -319,6 +331,7 @@ class VistaVivo(VistaBase):
     def _on_detenido(self, datos: dict) -> None:
         self.btn_iniciar.setEnabled(True)
         self.btn_detener.setEnabled(False)
+        self.btn_cerrar_vuelta.setEnabled(False)
         self._timer_estado.stop()
         if isinstance(datos, dict) and datos:
             self._mostrar_estado(datos)
@@ -328,6 +341,23 @@ class VistaVivo(VistaBase):
 
     def _on_error_detener(self, mensaje: str) -> None:
         self.lbl_estado.setText(f"Error al detener: {mensaje}")
+
+    def _cerrar_vuelta_actual(self) -> None:
+        self.btn_cerrar_vuelta.setEnabled(False)
+        self.api.vivo_cerrar_vuelta()
+
+    def _on_cerrar_vuelta_recibido(self, datos: dict) -> None:
+        self.btn_cerrar_vuelta.setEnabled(True)
+        lap_cerrada = datos.get("lap_cerrada", "?")
+        lap_actual = datos.get("lap_actual", "?")
+        self.lbl_estado.setText(
+            f"Vuelta {lap_cerrada} cerrada · vuelta actual: {lap_actual}"
+        )
+        self.lbl_prediccion.setText("")
+
+    def _on_error_cerrar_vuelta(self, mensaje: str) -> None:
+        self.btn_cerrar_vuelta.setEnabled(True)
+        self.lbl_estado.setText(f"Error al cerrar vuelta: {error_amigable(mensaje)}")
 
     # ------------------------------------------------------------------ Slots - estado REST
     @staticmethod

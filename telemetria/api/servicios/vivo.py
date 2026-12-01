@@ -107,6 +107,16 @@ class VivoSesion:
             self._detener_sin_lock()
         return self.estado()
 
+    def cerrar_vuelta(self) -> dict | None:
+        """Cierra la vuelta actual en el motor y devuelve la vuelta cerrada."""
+        with self._lock:
+            if self.motor is None:
+                return None
+            lap = self.motor.cerrar_vuelta_actual()
+            if lap is None:
+                return None
+            return {"lap_cerrada": lap, "lap_actual": self.motor.lap}
+
     def _detener_sin_lock(self) -> None:
         if self.fuente is not None:
             try:

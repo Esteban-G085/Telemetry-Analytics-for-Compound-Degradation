@@ -71,6 +71,8 @@ class ApiClient(QObject):
     error_vivo_iniciar = Signal(str)
     vivo_detenido = Signal(dict)
     error_vivo_detener = Signal(str)
+    vivo_cerrar_vuelta_recibido = Signal(dict)
+    error_vivo_cerrar_vuelta = Signal(str)
     vivo_estado_recibido = Signal(dict)
     error_vivo_estado = Signal(str)
     vivo_ventana_recibida = Signal(dict)
@@ -376,6 +378,16 @@ class ApiClient(QObject):
             "/api/vivo/detener",
             self.vivo_detenido,
             self.error_vivo_detener,
+            metodo="POST",
+            cuerpo={},
+        )
+
+    def vivo_cerrar_vuelta(self) -> None:
+        """Cierra la vuelta actual en el motor."""
+        self._pedir(
+            "/api/vivo/cerrar-vuelta",
+            self.vivo_cerrar_vuelta_recibido,
+            self.error_vivo_cerrar_vuelta,
             metodo="POST",
             cuerpo={},
         )

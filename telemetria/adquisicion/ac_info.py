@@ -238,6 +238,7 @@ class MemoriaAC:
             "timestamp_s": float(ciclo) if ciclo is not None else time.perf_counter(),
             "packetId": int(fis.packetId),
             "lap": lap,
+            "currentTime": float(graf.currentTime) if graf is not None else 0.0,
             "speed_kmh": float(fis.speedKmh),
             "throttle": float(fis.gas),
             "brake": float(fis.brake),
