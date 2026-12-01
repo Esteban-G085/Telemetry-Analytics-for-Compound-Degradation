@@ -89,6 +89,10 @@ class VistaReplay(VistaBase):
         self._redibujando = False
         self.escalas_independientes = False
         self._curva_es_control: dict[str, bool] = {}
+        self._x_dibujado_por_canal: dict[str, list[float]] = {}
+        self._n_original: int = 0
+        self._n_lttb: int = 0
+        self._n_escalon: int = 0
         self._construir_ui()
         self._cursor_comparar = CursorGrafico(self.grafico_comparar)
         self._cursor_detalle = CursorGrafico(self.grafico)
@@ -171,6 +175,9 @@ class VistaReplay(VistaBase):
                 "Selecciona varias senales habituales de una vez. "
                 "Tambien puedes marcarlas una a una en la lista de abajo."
             )
+            btn.setSizePolicy(
+                btn.sizePolicy().horizontalPolicy(), btn.sizePolicy().verticalPolicy()
+            )
             btn.clicked.connect(lambda _, n=nombre: self._aplicar_preset_chip(n))
             self.btn_preset_group.addButton(btn)
             lay.addWidget(btn)
@@ -189,11 +196,11 @@ class VistaReplay(VistaBase):
         )
         lay_c.addWidget(self.lista_comparar)
 
-        self.chk_normalizar = QCheckBox("Normalizar señales (0–1)")
+        self.chk_normalizar = QCheckBox("Normalizar cada senal (0–1)")
         self.chk_normalizar.setToolTip(
-            "Útil cuando las señales tienen unidades distintas: cada curva se "
-            "escala entre 0 y 1 para comparar su forma. La leyenda muestra el "
-            "rango original de cada señal."
+            "Escala cada curva entre 0 y 1 para comparar su forma. La leyenda "
+            "muestra el rango original de cada senal. Los valores originales no "
+            "se modifican."
         )
 
         self.chk_progreso = QCheckBox("Progreso de vuelta (%)")
@@ -201,13 +208,6 @@ class VistaReplay(VistaBase):
 
         self.chk_diferencia = QCheckBox("Diferencia A − B")
         self.chk_diferencia.setToolTip(tooltip("diferencia"))
-
-        self.chk_escalas_indep = QCheckBox("Escalas independientes")
-        self.chk_escalas_indep.setToolTip(
-            "Cada senal usa su propio rango vertical (se normaliza a 0-1 para "
-            "dibujar; la leyenda conserva el rango original)."
-        )
-        self.chk_escalas_indep.toggled.connect(self._toggle_escalas_independientes)
 
         self.btn_encuadrar = QPushButton("Ver toda la vuelta")
         self.btn_encuadrar.setToolTip(tooltip("encuadrar"))
@@ -218,7 +218,6 @@ class VistaReplay(VistaBase):
             self.chk_normalizar,
             self.chk_progreso,
             self.chk_diferencia,
-            self.chk_escalas_indep,
             self.btn_encuadrar,
         ):
             lay_opciones.addWidget(control)
@@ -317,7 +316,6 @@ class VistaReplay(VistaBase):
         self.chk_normalizar.toggled.connect(self._al_cambiar_normalizacion)
         self.chk_progreso.toggled.connect(self._actualizar_eje_comparacion)
         self.chk_diferencia.toggled.connect(self._actualizar_diferencia)
-        self.chk_escalas_indep.toggled.connect(self._cargar_comparacion)
         self.btn_encuadrar.clicked.connect(self._encuadrar_comparacion)
         self.grafico_comparar.plotItem.vb.sigRangeChanged.connect(
             self._al_cambiar_rango_comparacion
@@ -405,12 +403,6 @@ class VistaReplay(VistaBase):
         for btn in self.btn_preset_group.buttons():
             btn.setChecked(btn.text() == nombre)
 
-    def _toggle_escalas_independientes(self, activado: bool) -> None:
-        """Activa/desactiva escalas independientes por senal."""
-        self.escalas_independientes = activado
-        if self._series_comparar:
-            self._redibujar_curvas_comparar()
-
     def _on_comparacion_cambiada(self, _item: QListWidgetItem | None = None) -> None:
         self._cargar_comparacion()
 
@@ -460,11 +452,10 @@ class VistaReplay(VistaBase):
     # 🐴: un solo sitio para ejes, minimapa y encuadre del comparador: antes
     # _dibujar_comparacion y _actualizar_eje_comparacion repetían lo mismo.
     def _etiquetas_ejes_comparar(self, canales) -> None:
-        normalizar = self.chk_normalizar.isChecked() or self.escalas_independientes
+        normalizar = self.chk_normalizar.isChecked()
         self.grafico_comparar.setLabel(
             "left",
-            self._etiqueta_y(list(canales), normalizar)
-            + (" · escala por senal" if self.escalas_independientes else ""),
+            self._etiqueta_y(list(canales), normalizar),
         )
         self.grafico_comparar.setLabel(
             "bottom",
@@ -497,6 +488,7 @@ class VistaReplay(VistaBase):
             self.grafico_comparar.removeItem(curva)
         self._curvas_comparar.clear()
         self._curva_es_control.clear()
+        self._x_dibujado_por_canal.clear()
         self._series_comparar.clear()
         self._y_comparar_visible.clear()
         self._rangos_comparar.clear()
@@ -504,6 +496,9 @@ class VistaReplay(VistaBase):
         self._x_comparar_visible = []
         self._x_dibujado = []
         self._y_dibujado = {}
+        self._n_original = 0
+        self._n_lttb = 0
+        self._n_escalon = 0
         if hasattr(self, "lbl_puntos"):
             self.lbl_puntos.setText("Puntos dibujados: —")
         if hasattr(self, "contexto_comparar"):
@@ -554,7 +549,7 @@ class VistaReplay(VistaBase):
 
     def _y_para_comparar(self, canal: str) -> list[float]:
         valores = self._series_comparar.get(canal, [])
-        if self.chk_normalizar.isChecked() or self.escalas_independientes:
+        if self.chk_normalizar.isChecked():
             return self._normalizar(valores)
         return [float(v) if v is not None else 0.0 for v in valores]
 
@@ -586,41 +581,45 @@ class VistaReplay(VistaBase):
             if fin - ini < 2:
                 ini, fin = 0, len(self._x_comparar_visible)
 
-            x = self._x_comparar_visible[ini:fin]
-            crudo = {
-                canal: self._series_comparar[canal][ini:fin]
-                for canal in self._curvas_comparar
-            }
+            # x_reducido es la referencia inmutable: nunca se modifica.
             x_reducido, _, indices = reducir(
-                x,
-                crudo,
+                self._x_comparar_visible[ini:fin],
+                {
+                    canal: self._series_comparar[canal][ini:fin]
+                    for canal in self._curvas_comparar
+                },
                 presupuesto_puntos(self.grafico_comparar.width(), factor=2),
             )
-            self._x_dibujado = x_reducido
+            n_lttb = len(x_reducido)
+
             for canal, curva in self._curvas_comparar.items():
                 y_vals = [
                     self._y_comparar_visible[canal][ini + i] for i in indices
                 ]
                 if self._curva_es_control.get(canal, False):
-                    # Efecto escalon manual: duplicar cada X (salvo el ultimo)
-                    # con el siguiente X para que la curva suba/baje en vertical
-                    # solo en los puntos de cambio, sin segmentos diagonales.
+                    # Efecto escalon manual: coordenadas propias por señal.
                     x_step, y_step = [], []
                     for j in range(len(x_reducido) - 1):
                         x_step.extend([x_reducido[j], x_reducido[j + 1]])
                         y_step.extend([y_vals[j], y_vals[j]])
                     x_step.append(x_reducido[-1])
                     y_step.append(y_vals[-1])
-                    self._x_dibujado = x_step
+                    self._x_dibujado_por_canal[canal] = x_step
                     self._y_dibujado[canal] = y_step
                     curva.setData(x_step, y_step)
+                    self._n_escalon += len(x_step) - n_lttb
                 else:
+                    self._x_dibujado_por_canal[canal] = x_reducido
                     self._y_dibujado[canal] = y_vals
-                    curva.setData(self._x_dibujado, y_vals)
+                    curva.setData(x_reducido, y_vals)
 
+            self._x_dibujado = x_reducido
+            self._n_original = len(self._x_comparar_visible)
+            self._n_lttb = n_lttb
             self.lbl_puntos.setText(
-                f"Puntos dibujados: {len(self._x_dibujado)} · "
-                f"de {len(self._x_comparar_visible)} recibidos (LTTB)"
+                f"Original: {self._n_original} · "
+                f"LTTB: {self._n_lttb} · "
+                f"escalon extra: {self._n_escalon}"
             )
             self._actualizar_diferencia()
             self._ocultar_cursor()
@@ -655,18 +654,34 @@ class VistaReplay(VistaBase):
             return
 
         canales = list(self._series_comparar)
-        if len(canales) != 2 or not self._x_dibujado:
+        if len(canales) != 2:
             return
-        a = self._y_dibujado.get(canales[0], [])
-        b = self._y_dibujado.get(canales[1], [])
-        if not a or not b:
+
+        a_canal, b_canal = canales[0], canales[1]
+        # Rejilla temporal comun: X originales (sin duplicados de escalon).
+        x_comun = np.asarray(self._x_comparar_visible, dtype=float)
+        ya_step = np.asarray(self._y_dibujado.get(a_canal, []), dtype=float)
+        xa_step = np.asarray(
+            self._x_dibujado_por_canal.get(a_canal, x_comun), dtype=float
+        )
+        yb_step = np.asarray(self._y_dibujado.get(b_canal, []), dtype=float)
+        xb_step = np.asarray(
+            self._x_dibujado_por_canal.get(b_canal, x_comun), dtype=float
+        )
+        if x_comun.size < 2 or ya_step.size < 2 or yb_step.size < 2:
             return
-        diferencia = [
-            (float(x) - float(y)) if x is not None and y is not None else 0.0
-            for x, y in zip(a, b)
-        ]
+
+        # Filtrar puntos finitos de la rejilla.
+        m = np.isfinite(x_comun)
+        x_comun = x_comun[m]
+
+        # Interpolar ambas series escalonadas sobre la rejilla comun.
+        ya_en_x = np.interp(x_comun, xa_step, ya_step)
+        yb_en_x = np.interp(x_comun, xb_step, yb_step)
+        diferencia = ya_en_x - yb_en_x
+
         self._curva_diferencia = self.grafico_comparar.plot(
-            self._x_dibujado,
+            x_comun,
             diferencia,
             pen=pg.mkPen(TEXTO_SUAVE, width=1, style=Qt.PenStyle.DashLine),
             name="Diferencia A − B",
@@ -695,7 +710,8 @@ class VistaReplay(VistaBase):
         detalles: dict[str, list[str]] = {}
         for canal, valores in self._series_comparar.items():
             nombre = etiqueta_canal(canal)
-            series[nombre] = list(self._y_comparar_visible.get(canal, []))[:n]
+            y_visible = list(self._y_comparar_visible.get(canal, []))[:n]
+            series[nombre] = y_visible
             if normalizar:
                 unidades[nombre] = "0–1"
                 detalles[nombre] = [

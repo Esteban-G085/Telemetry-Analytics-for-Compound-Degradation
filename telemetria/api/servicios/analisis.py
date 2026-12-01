@@ -66,6 +66,11 @@ def ridge_por_vuelta(
     feats = sesion.feats
     if feats.empty:
         raise ValueError("La sesion no genero ventanas validas")
+    if "lap" not in feats.columns:
+        raise ValueError(
+            "La sesion no tiene columna 'lap' en las features. "
+            "Verifique que el CSV cargado incluya la columna lap."
+        )
 
     X, cols = modelo.matriz_features(feats, excluir=tuple(excluir))
     laps = feats["lap"].to_numpy()
@@ -336,6 +341,11 @@ def sensores(
     feats = sesion.feats
     if feats.empty:
         raise ValueError("La sesion no genero ventanas validas")
+    if "lap" not in feats.columns:
+        raise ValueError(
+            "La sesion no tiene columna 'lap' en las features. "
+            "Verifique que el CSV cargado incluya la columna lap."
+        )
 
     X_all, cols = modelo.matriz_features(feats)
     laps = feats["lap"].to_numpy()

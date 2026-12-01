@@ -535,10 +535,206 @@ def test_replay_progreso_y_diferencia(ventana, api) -> None:
 
     replay.chk_diferencia.setChecked(True)
     assert replay._curva_diferencia is not None
-    # Diferencia con efecto de escalon: throttle=[0,0,1,1,0.5], brake=[1,1,0,0,0.5].
+    # Diferencia sobre rejilla temporal comun [0, 50, 100]:
+    # throttle=[0,1,0.5], brake=[1,0,0.5] -> diff=[-1,1,0]
     assert replay._curva_diferencia.getData()[1] == pytest.approx(
-        [-1.0, -1.0, 1.0, 1.0, 0.0]
+        [-1.0, 1.0, 0.0]
+        )
+
+
+def test_replay_velocidad_deslizamiento_continuas(ventana, api) -> None:
+    """Dos senales continuas (no de control) se dibujan sin efecto de escalon."""
+    api.sesion_activa_recibida.emit(SESION)
+    api.canales_recibidos.emit({"canales": CANALES})
+    replay = ventana.pestanas.widget(5)
+    # Seleccionar manualmente velocidad y deslizamiento
+    for i in range(replay.lista_comparar.count()):
+        item = replay.lista_comparar.item(i)
+        canal = item.data(Qt.ItemDataRole.UserRole)
+        item.setCheckState(
+            Qt.CheckState.Checked if canal in ("speed_kmh", "wheel_slip_fl") else Qt.CheckState.Unchecked
+        )
+    api.vuelta_comparar_recibida.emit(
+        {
+            "lap": 1,
+            "t": [0.0, 1.0, 2.0],
+            "series": {
+                "speed_kmh": [0.0, 50.0, 100.0],
+                "wheel_slip_fl": [0.1, 0.2, 0.15],
+            },
+        }
     )
+    assert set(replay._curvas_comparar) == {"speed_kmh", "wheel_slip_fl"}
+    # Senales continuas: 3 puntos, sin duplicacion de escalon.
+    assert len(replay._curvas_comparar["speed_kmh"].getData()[0]) == 3
+
+
+def test_replay_acelerador_velocidad_mixtas(ventana, api) -> None:
+    """Senal de control (throttle) + continua (speed_kmh): coordenadas propias."""
+    api.sesion_activa_recibida.emit(SESION)
+    api.canales_recibidos.emit({"canales": CANALES})
+    replay = ventana.pestanas.widget(5)
+    for i in range(replay.lista_comparar.count()):
+        item = replay.lista_comparar.item(i)
+        canal = item.data(Qt.ItemDataRole.UserRole)
+        item.setCheckState(
+            Qt.CheckState.Checked if canal in ("throttle", "speed_kmh") else Qt.CheckState.Unchecked
+        )
+    api.vuelta_comparar_recibida.emit(
+        {
+            "lap": 1,
+            "t": [0.0, 1.0, 2.0],
+            "series": {
+                "throttle": [0.0, 1.0, 0.0],
+                "speed_kmh": [0.0, 50.0, 100.0],
+            },
+        }
+    )
+    assert set(replay._curvas_comparar) == {"throttle", "speed_kmh"}
+    # Throttle es de control: 3 puntos -> 5 con escalon.
+    assert len(replay._curvas_comparar["throttle"].getData()[0]) == 5
+    # Velocidad es continua: 3 puntos sin duplicar.
+    assert len(replay._curvas_comparar["speed_kmh"].getData()[0]) == 3
+
+
+def test_replay_freno_temperatura_mixtas(ventana, api) -> None:
+    """Senal de control (brake) + temperatura continua."""
+    api.sesion_activa_recibida.emit(SESION)
+    api.canales_recibidos.emit({"canales": CANALES})
+    replay = ventana.pestanas.widget(5)
+    for i in range(replay.lista_comparar.count()):
+        item = replay.lista_comparar.item(i)
+        canal = item.data(Qt.ItemDataRole.UserRole)
+        item.setCheckState(
+            Qt.CheckState.Checked if canal in ("brake", "temp_core_c_fl") else Qt.CheckState.Unchecked
+        )
+    api.vuelta_comparar_recibida.emit(
+        {
+            "lap": 1,
+            "t": [0.0, 1.0, 2.0],
+            "series": {
+                "brake": [0.0, 1.0, 0.0],
+                "temp_core_c_fl": [80.0, 81.0, 80.5],
+            },
+        }
+    )
+    assert set(replay._curvas_comparar) == {"brake", "temp_core_c_fl"}
+    assert len(replay._curvas_comparar["brake"].getData()[0]) == 5
+    assert len(replay._curvas_comparar["temp_core_c_fl"].getData()[0]) == 3
+
+
+def test_replay_diferencia_senales_mixtas(ventana, api) -> None:
+    """Diferencia A-B con senal de control + continua: interpola en rejilla comun."""
+    api.sesion_activa_recibida.emit(SESION)
+    api.canales_recibidos.emit({"canales": CANALES})
+    replay = ventana.pestanas.widget(5)
+    for i in range(replay.lista_comparar.count()):
+        item = replay.lista_comparar.item(i)
+        canal = item.data(Qt.ItemDataRole.UserRole)
+        item.setCheckState(
+            Qt.CheckState.Checked if canal in ("throttle", "speed_kmh") else Qt.CheckState.Unchecked
+        )
+    api.vuelta_comparar_recibida.emit(
+        {
+            "lap": 1,
+            "t": [0.0, 1.0, 2.0],
+            "series": {
+                "throttle": [0.0, 1.0, 0.0],
+                "speed_kmh": [0.0, 50.0, 100.0],
+            },
+        }
+    )
+    replay.chk_diferencia.setChecked(True)
+    assert replay._curva_diferencia is not None
+    # 3 puntos en rejilla comun: [0, 50, 100]
+    assert len(replay._curva_diferencia.getData()[1]) == 3
+
+
+def test_replay_contador_puntos_con_escalon(ventana, api) -> None:
+    """El contador separa originales, LTTB y duplicados de escalon."""
+    api.sesion_activa_recibida.emit(SESION)
+    api.canales_recibidos.emit({"canales": CANALES})
+    replay = ventana.pestanas.widget(5)
+    for i in range(replay.lista_comparar.count()):
+        item = replay.lista_comparar.item(i)
+        canal = item.data(Qt.ItemDataRole.UserRole)
+        item.setCheckState(
+            Qt.CheckState.Checked if canal in ("throttle", "brake") else Qt.CheckState.Unchecked
+        )
+    api.vuelta_comparar_recibida.emit(
+        {
+            "lap": 1,
+            "t": [0.0, 1.0, 2.0],
+            "series": {
+                "throttle": [0.0, 1.0, 0.5],
+                "brake": [1.0, 0.0, 0.5],
+            },
+        }
+    )
+    texto = replay.lbl_puntos.text()
+    assert "Original:" in texto
+    assert "LTTB:" in texto
+    assert "escalon extra:" in texto
+
+
+def test_replay_normalizacion_y_cursor(ventana, api) -> None:
+    """Con normalizacion activada, el cursor muestra 0-1 y rangos originales."""
+    api.sesion_activa_recibida.emit(SESION)
+    api.canales_recibidos.emit({"canales": CANALES})
+    replay = ventana.pestanas.widget(5)
+    for i in range(replay.lista_comparar.count()):
+        item = replay.lista_comparar.item(i)
+        canal = item.data(Qt.ItemDataRole.UserRole)
+        item.setCheckState(
+            Qt.CheckState.Checked if canal in ("throttle", "brake") else Qt.CheckState.Unchecked
+        )
+    replay.chk_normalizar.setChecked(True)
+    api.vuelta_comparar_recibida.emit(
+        {
+            "lap": 1,
+            "t": [0.0, 1.0, 2.0],
+            "series": {
+                "throttle": [10.0, 20.0, 30.0],
+                "brake": [100.0, 200.0, 300.0],
+            },
+        }
+    )
+    for curva in replay._curvas_comparar.values():
+        y = curva.getData()[1]
+        assert min(y) == pytest.approx(0.0)
+        assert max(y) == pytest.approx(1.0)
+    assert "0–1" in replay.grafico_comparar.getPlotItem().getAxis("left").labelText
+
+
+def test_replay_zoom_redibuja_curvas_escalon(ventana, api) -> None:
+    """Al hacer zoom, las curvas de escalon se redibujan con coordenadas propias."""
+    api.sesion_activa_recibida.emit(SESION)
+    api.canales_recibidos.emit({"canales": CANALES})
+    replay = ventana.pestanas.widget(5)
+    for i in range(replay.lista_comparar.count()):
+        item = replay.lista_comparar.item(i)
+        canal = item.data(Qt.ItemDataRole.UserRole)
+        item.setCheckState(
+            Qt.CheckState.Checked if canal in ("throttle", "brake") else Qt.CheckState.Unchecked
+        )
+    api.vuelta_comparar_recibida.emit(
+        {
+            "lap": 1,
+            "t": [0.0, 1.0, 2.0, 3.0, 4.0],
+            "series": {
+                "throttle": [0.0, 1.0, 1.0, 0.0, 0.0],
+                "brake": [0.0, 0.0, 1.0, 1.0, 0.0],
+            },
+        }
+    )
+    # Simular zoom: cambiar el rango visible y disparar redibujado.
+    vb = replay.grafico_comparar.plotItem.vb
+    vb.setXRange(1.0, 3.0, padding=0)
+    replay._al_cambiar_rango_comparacion()
+    # Las curvas deben seguir teniendo coordenadas compatibles X/Y.
+    for canal, curva in replay._curvas_comparar.items():
+        x, y = curva.getData()
+        assert len(x) == len(y)
 
 
 def test_replay_cursor_y_encuadre(ventana, api) -> None:
