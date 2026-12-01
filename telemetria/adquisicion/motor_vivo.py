@@ -101,7 +101,7 @@ class MotorVivo:
         self._modo = "none"
         self.lap: int | None = None
         self._vueltas_contadas: int = 0
-        self._current_time_prev: float | None = None
+        self._last_time_prev: float | None = None
         self._por_vuelta: dict[int, float] = {}
         self._por_vuelta_rueda: dict[str, dict[int, float]] = {w: {} for w in RUEDAS}
         self._n_por_vuelta: dict[int, int] = {}
@@ -118,8 +118,8 @@ class MotorVivo:
             self.ultimo = m
             lap = m.get("lap")
             lap = int(lap) if lap is not None else None
-            current_time = m.get("currentTime")
-            current_time = float(current_time) if current_time is not None else None
+            last_time = m.get("lastTime")
+            last_time = float(last_time) if last_time is not None else None
 
             cierre = False
             if lap is not None and self.lap is not None and lap != self.lap:
@@ -133,21 +133,20 @@ class MotorVivo:
                 cierre = True
                 self._grip_vuelta.clear()
             elif (
-                current_time is not None
-                and self._current_time_prev is not None
-                and current_time > 1.0
-                and self._current_time_prev > 5.0
-                and current_time < self._current_time_prev * 0.5
+                last_time is not None
+                and self._last_time_prev is not None
+                and last_time > 0.0
+                and last_time != self._last_time_prev
             ):
-                # currentTime se reinició (cruce de línea de meta) aunque lap
-                # no cambiara: cerrar la vuelta en curso de forma automática.
+                # lastTime cambió: AC completó una vuelta (se actualiza al cruzar
+                # la línea de meta aunque completedLaps/lap no avance).
                 self._cerrar_vuelta(self._vueltas_contadas + 1)
                 self._detectar_neumaticos(self._vueltas_contadas + 1)
                 cierre = True
                 self._grip_vuelta.clear()
 
             self.lap = lap
-            self._current_time_prev = current_time
+            self._last_time_prev = last_time
             self._actualizar_degradacion(m)
 
     def _reiniciar_historia(self, lap: int | None) -> None:
@@ -163,7 +162,7 @@ class MotorVivo:
         self._filtro_ruedas = {w: None for w in RUEDAS}
         self._n_filtrados = 0
         self._vueltas_contadas = 0
-        self._current_time_prev = None
+        self._last_time_prev = None
         self._reiniciar_pico(lap)
 
     def _reiniciar_pico(self, lap: int | None) -> None:
@@ -173,7 +172,7 @@ class MotorVivo:
         self._lap_calibracion = lap
         self._grip_calibracion.clear()
         self._grip_vuelta.clear()
-        self._current_time_prev = None
+        self._last_time_prev = None
 
     def _paso_filtro(self, estado: dict | None, obs: float, r: float | None = None) -> dict:
         """Avanza el Kalman una vuelta sin mutar el estado recibido."""
@@ -301,7 +300,7 @@ class MotorVivo:
             self._cerrar_vuelta(lap_cerrada)
             self._detectar_neumaticos(lap_cerrada)
             self._grip_vuelta.clear()
-            self._current_time_prev = None
+            self._last_time_prev = None
             return lap_cerrada
 
     # --- estado ---
