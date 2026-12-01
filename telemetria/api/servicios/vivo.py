@@ -7,12 +7,17 @@ reprocesable en ``data/vivo/``.
 
 from __future__ import annotations
 
+import shutil
 import threading
 import time
 from pathlib import Path
 
 from telemetria.adquisicion.fuentes import BusTiempoReal, FuenteCSV, FuenteVivo
-from telemetria.adquisicion.motor_vivo import LoggerVivo, MotorVivo
+from telemetria.adquisicion.motor_vivo import (
+    MIN_VUELTAS_PREDICCION,
+    LoggerVivo,
+    MotorVivo,
+)
 
 from telemetria.api.servicios.cache_memoria import RAIZ, CacheMemoria
 
@@ -29,6 +34,7 @@ class VivoSesion:
         self.motor: MotorVivo | None = None
         self.logger: LoggerVivo | None = None
         self.ruta_csv: str | None = None
+        self.ruta_raw: str | None = None
         self.fuente_nombre: str | None = None
         self.archivo: str | None = None
         self.iniciada_en: float | None = None
@@ -72,9 +78,6 @@ class VivoSesion:
             logger = LoggerVivo(self.dir_vivo, nombre)
             # CSV crudo: se suscribe a la fuente antes del acondicionador (A1/D7).
             nueva.suscribir_crudo(logger.registrar)
-            if fuente == "ac":
-                # En AC la verdad se deriva del grip en el motor (A5).
-                motor.logger = logger
 
             # Recien ahora se detiene la sesion anterior y se publica la nueva.
             self._detener_sin_lock()
@@ -104,6 +107,16 @@ class VivoSesion:
             self._detener_sin_lock()
         return self.estado()
 
+    def cerrar_vuelta(self) -> dict | None:
+        """Cierra la vuelta actual en el motor y devuelve la vuelta cerrada."""
+        with self._lock:
+            if self.motor is None:
+                return None
+            lap = self.motor.cerrar_vuelta_actual()
+            if lap is None:
+                return None
+            return {"lap_cerrada": lap, "lap_actual": self.motor.lap}
+
     def _detener_sin_lock(self) -> None:
         if self.fuente is not None:
             try:
@@ -116,8 +129,21 @@ class VivoSesion:
                     self.fuente.join(timeout=2.0)
             except Exception:  # noqa: BLE001
                 pass
+        self.ruta_raw: str | None = None
         if self.logger is not None:
+            ruta_vivo = self.logger.ruta
             self.logger.cerrar()
+            # Auto-copia a data/raw/ para que aparezca en la pestaña Sesiones
+            # y se pueda revisar sin depender de la pestaña En vivo.
+            if ruta_vivo and ruta_vivo.is_file():
+                try:
+                    dir_raw = self.cache.dir_raw
+                    dir_raw.mkdir(parents=True, exist_ok=True)
+                    destino = dir_raw / f"vivo_{ruta_vivo.name}"
+                    shutil.copy2(ruta_vivo, destino)
+                    self.ruta_raw = str(destino)
+                except OSError as exc:  # noqa: BLE001
+                    self.error = f"captura guardada en vivo, pero no se pudo copiar a data/raw/: {exc}"
         self.fuente = None
         self.logger = None
         self.iniciada_en = None
@@ -147,6 +173,11 @@ class VivoSesion:
                 "degradacion_modo": "none",
                 "paquetes_perdidos": 0,
                 "errores_subs": 0,
+                "ruta_csv": None,
+                "tamano_kb": None,
+                "vueltas_cerradas": 0,
+                "vueltas_para_predecir": MIN_VUELTAS_PREDICCION,
+                "prediccion_lista": False,
             }
         estado = self.motor.estado()
         # `activo` = capturando ahora mismo (el motor lo usa como "hay datos").
@@ -156,6 +187,13 @@ class VivoSesion:
             self.error = errores[-1]
         estado["error"] = self.error
         estado["ruta_csv"] = self.ruta_csv
+        estado["ruta_raw"] = self.ruta_raw
+        ruta = Path(self.ruta_csv) if self.ruta_csv else None
+        estado["tamano_kb"] = (
+            round(ruta.stat().st_size / 1024.0, 1)
+            if ruta is not None and ruta.is_file()
+            else None
+        )
         estado["segundos"] = (
             round(time.time() - self.iniciada_en, 2) if self.iniciada_en else None
         )
@@ -171,6 +209,22 @@ class VivoSesion:
         if self.motor is None:
             return {"t": [], "series": {}, "lap": [], "n": 0}
         return self.motor.ventana(n=n, canales=canales)
+
+    def cargar_en_cache(self, archivo: str):
+        """Procesa una captura de ``data/vivo/`` y la deja activa para predecir.
+
+        Solo acepta un nombre de archivo, no una ruta: asi la captura no puede
+        salirse de la carpeta de vivo ni leer CSV ajenos al proyecto.
+        """
+        nombre = (archivo or "").strip()
+        if not nombre or Path(nombre).name != nombre:
+            raise ValueError("archivo debe ser un nombre de data/vivo, sin rutas")
+        if Path(nombre).suffix.lower() != ".csv":
+            raise ValueError("archivo debe ser un CSV de data/vivo")
+        ruta = (self.dir_vivo / nombre).resolve()
+        if ruta.parent != self.dir_vivo.resolve() or not ruta.is_file():
+            raise FileNotFoundError(f"captura no encontrada en data/vivo: {nombre}")
+        return self.cache.cargar_contenido(ruta.read_bytes(), nombre)
 
     def listar(self) -> list[dict]:
         self.dir_vivo.mkdir(parents=True, exist_ok=True)

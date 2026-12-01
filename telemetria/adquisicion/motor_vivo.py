@@ -1,20 +1,19 @@
-"""Motor de analisis en vivo y logger CSV (Etapa 3).
+"""Motor de análisis en vivo y logger CSV (Etapa 3).
 
 :class:`MotorVivo` consume el :class:`~sim.fuentes.BusTiempoReal` y calcula, sin
-mirar al futuro:
-
-  - la **degradacion** por rueda a partir del ``grip`` de AC (``tyreWear``,
-    auto-calibrado contra su pico: ``(pico - grip) / pico``), o de la columna
-    ``degradacion`` inyectada por :class:`~sim.fuentes.FuenteCSV` en modo seco;
-  - las **features** de la ultima ventana (reutiliza `src.features`);
-  - la **prediccion** de las proximas vueltas con el mismo Kalman de la Etapa 1
-    (`src.modelo.KalmanDegradacion`);
-  - el **espectro** de Welch de la ventana reciente.
+mirar al futuro, la **degradación agregada** desde el ``grip`` de AC (pico P95
+de las primeras vueltas del stint) o desde la columna ``degradacion`` inyectada
+en modo seco, además de features, predicción agregada con Kalman y el espectro
+de Welch de la ventana.
 
 :class:`LoggerVivo` escribe el CSV **crudo** (antes del acondicionador, para
-reprocesarlo en batch segun D7) con el esquema del proyecto mas las columnas
-extra ``packetId``, ``grip_*`` y ``degradacion`` (A1/A5) y, si hay verdad, un
-``<nombre>_verdad.csv`` companero que el pipeline detecta automaticamente.
+reprocesarlo en batch) con el esquema del proyecto y las columnas extra
+``packetId``, ``grip_*`` y ``degradacion``.
+
+🐴: se quitó el ``_verdad.csv``: la verdad se recalcula en batch desde el CSV
+crudo. El pico se calibra con P95 y se reinicia por stint (B1); el Kalman es
+incremental, con ``R`` ampliado para la vuelta en curso y predicción por rueda
+(B4/B5).
 """
 
 from __future__ import annotations
@@ -35,57 +34,8 @@ from telemetria.pipeline.modelo import KalmanDegradacion
 from telemetria.adquisicion.fuentes import BusTiempoReal, columnas_de
 
 
-class _FiltroKalmanVivo:
-    """Kalman nivel+tendencia que se actualiza vuelta a vuelta (B5).
-
-    Mantiene el estado filtrado y cuantas observaciones lleva asimiladas, para
-    que ``estado()`` no vuelva a filtrar toda la historia en cada trama
-    (~10 Hz). La vuelta en curso se evalua sobre una **copia** del estado, de
-    modo que no contamina el filtro persistente (B4).
-    """
-
-    def __init__(self, cfg: dict):
-        kc = cfg["modelo"]["kalman"]
-        self.kal = KalmanDegradacion(
-            float(kc["q_nivel"]),
-            float(kc["q_pendiente"]),
-            float(kc["r"]),
-            monotono=bool(kc.get("monotono", True)),
-        )
-        self.reiniciar()
-
-    def reiniciar(self) -> None:
-        self._x = None
-        self._P = None
-        self._nivel_prev: float | None = None
-        self._n = 0
-
-    @property
-    def n(self) -> int:
-        return self._n
-
-    def agregar(self, obs: float) -> None:
-        obs = float(obs)
-        if self._x is None:
-            self._x = np.array([obs, 0.0])
-            self._P = np.diag([1.0, 1e-4])
-        self._x, self._P = self.kal.paso(self._x, self._P, obs, nivel_prev=self._nivel_prev)
-        self._nivel_prev = float(self._x[0])
-        self._n += 1
-
-    def estado_actual(self):
-        if self._x is None:
-            return None
-        return self._x.copy(), self._P.copy(), self._nivel_prev
-
-
 def _rellenar_huecos(x: np.ndarray) -> np.ndarray | None:
-    """Recorta extremos NaN e interpola los huecos internos (B9).
-
-    El Welch en vivo descartaba los NaN y concatenaba el resto, uniendo
-    muestras separadas en el tiempo y metiendo discontinuidades artificiales en
-    la PSD. Aqui se recorta lo no valido del borde y se interpola el interior.
-    """
+    """Recorta extremos NaN e interpola los huecos internos (B9)."""
     finitos = np.isfinite(x)
     if finitos.all():
         return x
@@ -99,20 +49,23 @@ def _rellenar_huecos(x: np.ndarray) -> np.ndarray | None:
     return np.interp(t, t[f], tramo[f])
 
 
-class MotorVivo:
-    #: Vueltas completas usadas para calibrar el pico de grip (B1).
-    VUELTAS_CALIB_PICO = 5
-    #: Percentil del grip de las primeras vueltas que fija el pico (B1).
-    PICO_PERCENTIL = 95.0
-    #: Salto absoluto de grip sobre el minimo reciente que delata un cambio de
-    #: neumaticos (el grip vuelve al nivel de set nuevo) (B1).
-    UMBRAL_SALTO_GRIP = 0.05
-    #: Muestras recientes (a fs de salida, ~5 s) que definen el minimo contra el
-    #: que se detecta el salto.
-    VENTANA_RECIENTE_GRIP = 500
-    #: Tope del factor de R para la vuelta en curso (media parcial ruidosa, B4).
-    R_PARCIAL_MAX = 25.0
+# B1: el pico se calibra con un percentil alto, no con un máximo que un valor
+# espurio puede fijar para toda la sesión. Se congela al cerrar las primeras
+# vueltas del stint y se recalibra si el grip sube de forma sostenida (neumáticos
+# nuevos) o si la vuelta retrocede (nueva sesión). AC no expone un indicador de
+# cambio de compuesto, así que la subida de grip es la única señal observable.
+PICO_PERCENTIL = 95.0
+PICO_CALIBRACION_VUELTAS = 5
+PICO_MIN_MUESTRAS = 50
+PICO_SUBIDA_NEUMATICOS = 0.02  # 2 % sobre el pico, medido en la mediana de la vuelta
+PICO_MAX_MUESTRAS = 20000
 
+# El Kalman nivel+pendiente necesita al menos dos vueltas cerradas: con una
+# sola observacion no puede estimar tendencia. No es un fallo, es un requisito.
+MIN_VUELTAS_PREDICCION = 2
+
+
+class MotorVivo:
     def __init__(self, cfg: dict, bus: BusTiempoReal, *, fuente: str = "ac"):
         self.cfg = cfg
         self.bus = bus
@@ -122,32 +75,39 @@ class MotorVivo:
         self.anticipacion = int(v.get("anticipacion_vueltas", 3))
         self.nperseg = int(cfg["features"]["welch_nperseg"])
 
+        # B4/B5: el Kalman se mantiene incremental; solo se avanza un paso cuando
+        # se cierra una vuelta. El estado de la vuelta en curso se deriva en cada
+        # consulta sin tocar el estado confirmado.
+        kc = cfg["modelo"]["kalman"]
+        self._kal = KalmanDegradacion(
+            float(kc["q_nivel"]), float(kc["q_pendiente"]), float(kc["r"]),
+            monotono=bool(kc.get("monotono", True)),
+        )
+        self._z = float(cfg["evaluacion"]["z"])
+        self._r_parcial_factor = max(1.0, float(v.get("r_vuelta_parcial_factor", 4.0)))
+        self._filtro: dict | None = None
+        self._filtro_ruedas: dict[str, dict | None] = {w: None for w in RUEDAS}
+        self._n_filtrados = 0
+
         self._lock = threading.Lock()
         self.n = 0
         self.ultimo: dict | None = None
-        self.pico: dict[str, float] = {w: 0.0 for w in RUEDAS}
+        self.pico = 0.0
+        self._pico_fijado = False
+        self._lap_calibracion: int | None = None
+        self._grip_calibracion: deque[float] = deque(maxlen=PICO_MAX_MUESTRAS)
+        self._grip_vuelta: deque[float] = deque(maxlen=PICO_MAX_MUESTRAS)
         self.deg_actual: dict[str, float] = {w: float("nan") for w in RUEDAS}
         self._modo = "none"
         self.lap: int | None = None
+        self._vueltas_contadas: int = 0
         self._por_vuelta: dict[int, float] = {}
-        self._suma = {w: 0.0 for w in RUEDAS}
-        self._cuenta = {w: 0 for w in RUEDAS}
-        # Historia por rueda y prediccion incremental (B4/B5).
         self._por_vuelta_rueda: dict[str, dict[int, float]] = {w: {} for w in RUEDAS}
-        self._n_lap: list[int] = []
-        self._n_lap_r: dict[str, list[int]] = {w: [] for w in RUEDAS}
-        self._filtro = _FiltroKalmanVivo(cfg)
-        self._filtros_r = {w: _FiltroKalmanVivo(cfg) for w in RUEDAS}
-        # Calibracion robusta del pico (B1).
-        self._calibrando_pico = True
-        self._muestras_pico: dict[str, list[float]] = {w: [] for w in RUEDAS}
-        self._vueltas_calib: set[int] = set()
-        # Grip reciente por rueda para detectar cambio de neumaticos (B1).
-        self._grip_reciente: dict[str, deque[float]] = {
-            w: deque(maxlen=self.VENTANA_RECIENTE_GRIP) for w in RUEDAS
-        }
-        # Logger opcional para volcar la verdad derivada del grip (A5, solo AC).
-        self.logger = None
+        self._n_por_vuelta: dict[int, int] = {}
+        self._suma = 0.0
+        self._cuenta = 0
+        self._suma_rueda: dict[str, float] = {w: 0.0 for w in RUEDAS}
+        self._cuenta_rueda: dict[str, int] = {w: 0 for w in RUEDAS}
         bus.suscribir(self._on_muestra)
 
     # --- consumo ---
@@ -157,139 +117,171 @@ class MotorVivo:
             self.ultimo = m
             lap = m.get("lap")
             lap = int(lap) if lap is not None else None
+
             if lap is not None and self.lap is not None and lap != self.lap:
                 if lap < self.lap:
-                    # La vuelta retrocede: nueva sesion/stint (B10). No se
-                    # sobrescribe la historia: se reinicia (neumaticos nuevos).
-                    self._reiniciar_stint()
+                    # Nueva sesión: historia, filtros y calibración del pico.
+                    self._reiniciar_historia(lap)
                 else:
-                    self._cerrar_vuelta(self.lap)
+                    # Lap de AC avanzó: cerrar la vuelta en curso.
+                    self._cerrar_vuelta(self._vueltas_contadas + 1)
+                    self._detectar_neumaticos(self._vueltas_contadas + 1)
+                self._grip_vuelta.clear()
+
             self.lap = lap
             self._actualizar_degradacion(m)
-            for w in RUEDAS:
-                d = self.deg_actual[w]
-                if d == d:  # no NaN
-                    self._suma[w] += d
-                    self._cuenta[w] += 1
+
+    def _reiniciar_historia(self, lap: int | None) -> None:
+        """Limpia la serie de vueltas y el Kalman al cambiar de stint."""
+        self._por_vuelta = {}
+        self._por_vuelta_rueda = {w: {} for w in RUEDAS}
+        self._n_por_vuelta = {}
+        self._suma = 0.0
+        self._cuenta = 0
+        self._suma_rueda = {w: 0.0 for w in RUEDAS}
+        self._cuenta_rueda = {w: 0 for w in RUEDAS}
+        self._filtro = None
+        self._filtro_ruedas = {w: None for w in RUEDAS}
+        self._n_filtrados = 0
+        self._vueltas_contadas = 0
+        self._reiniciar_pico(lap)
+
+    def _reiniciar_pico(self, lap: int | None) -> None:
+        """Arranca una calibración nueva (nueva sesión o neumáticos nuevos)."""
+        self.pico = 0.0
+        self._pico_fijado = False
+        self._lap_calibracion = lap
+        self._grip_calibracion.clear()
+        self._grip_vuelta.clear()
+
+    def _paso_filtro(self, estado: dict | None, obs: float, r: float | None = None) -> dict:
+        """Avanza el Kalman una vuelta sin mutar el estado recibido."""
+        if estado is None:
+            x = np.array([float(obs), 0.0])
+            P = np.diag([1.0, 1e-4])
+            nivel_prev = None
+        else:
+            x = estado["x"].copy()
+            P = estado["P"].copy()
+            nivel_prev = estado["nivel_prev"]
+        x, P = self._kal.paso(x, P, float(obs), r=r, nivel_prev=nivel_prev)
+        return {"x": x, "P": P, "nivel_prev": float(x[0])}
+
+    def _detectar_neumaticos(self, lap: int) -> None:
+        """Reinicia el pico si la vuelta cerrada muestra un grip mucho mayor.
+
+        AC no publica un cambio de compuesto: solo se observa una subida
+        sostenida de `tyreWear` entre vueltas. Se usa la mediana de la vuelta
+        para que un pico aislado no dispare un reinicio.
+        """
+        if (
+            not self._pico_fijado
+            or self.pico <= 0.0
+            or len(self._grip_vuelta) < PICO_MIN_MUESTRAS
+        ):
+            return
+        mediana = float(np.median(np.fromiter(self._grip_vuelta, dtype=float)))
+        if mediana > self.pico * (1.0 + PICO_SUBIDA_NEUMATICOS):
+            # Neumáticos nuevos: la degradación previa ya no es comparable.
+            self._reiniciar_historia(lap)
+
+    def _pico_robusto(self) -> float:
+        if not self._grip_calibracion:
+            return 0.0
+        x = np.fromiter(self._grip_calibracion, dtype=float)
+        return float(np.percentile(x, PICO_PERCENTIL))
 
     def _actualizar_degradacion(self, m: dict) -> None:
-        # ``grip = 0.0`` es el centinela de "sin senal" (modo seco y tests):
-        # solo habilita la rama de grip un valor finito y positivo. Un NaN
-        # tampoco la habilita, de modo que se cae a la columna ``degradacion``
-        # inyectada (o a modo "none") de forma consistente.
-        tiene_grip = any(
-            isinstance(g, (int, float, np.floating)) and np.isfinite(g) and g > 0
-            for g in (m.get(f"grip_{w}") for w in RUEDAS)
-        )
-        if tiene_grip:
+        # ``grip = 0.0`` y NaN son centinelas de "sin señal" (modo seco/tests):
+        # solo habilita la rama de grip un valor finito y positivo.
+        grips = {w: _num(m.get(f"grip_{w}")) for w in RUEDAS}
+        validos = [g for g in grips.values() if g is not None and g > 0]
+        if validos:
             self._modo = "verdad"
-            for w in RUEDAS:
-                g = m.get(f"grip_{w}")
-                if g is None or not np.isfinite(g) or g <= 0:
-                    self.deg_actual[w] = float("nan")
-                    continue
-                g = float(g)
-                self._grip_reciente[w].append(g)
-                if self._calibrando_pico:
-                    self._muestras_pico[w].append(g)
-                    self.pico[w] = max(self.pico[w], g)
-                elif (
-                    len(self._grip_reciente[w]) >= 10
-                    and g - min(self._grip_reciente[w]) > self.UMBRAL_SALTO_GRIP
-                ):
-                    # El grip vuelve al nivel de un set nuevo: cambio de
-                    # neumaticos detectado (B1). Se recalibra el pico.
-                    self._reiniciar_calibracion_pico()
-                    self._muestras_pico[w].append(g)
-                    self.pico[w] = max(self.pico[w], g)
-                if self.pico[w] > 0:
-                    self.deg_actual[w] = float(
-                        np.clip((self.pico[w] - g) / self.pico[w], 0.0, 1.0)
-                    )
-                else:
-                    self.deg_actual[w] = float("nan")
-            return
-        d = m.get("degradacion")
-        if d is not None and np.isfinite(d):
-            self._modo = "verdad"
-            for w in RUEDAS:
-                self.deg_actual[w] = float(d)
-            return
-        self._modo = "none"
-        for w in RUEDAS:
-            self.deg_actual[w] = float("nan")
-
-    def _reiniciar_calibracion_pico(self) -> None:
-        """Vuelve a la fase de calibracion (pico provisional = maximo)."""
-        self._calibrando_pico = True
-        self._muestras_pico = {w: [] for w in RUEDAS}
-        self._vueltas_calib = set()
-        self.pico = {w: 0.0 for w in RUEDAS}
-        self._grip_reciente = {w: deque(maxlen=self.VENTANA_RECIENTE_GRIP) for w in RUEDAS}
-
-    def _finalizar_calibracion_pico(self) -> None:
-        """Fija el pico como el percentil P95 de las primeras vueltas (B1)."""
-        for w in RUEDAS:
-            muestras = self._muestras_pico[w]
-            if len(muestras) >= 10:
-                self.pico[w] = float(
-                    np.percentile(np.asarray(muestras, dtype=float), self.PICO_PERCENTIL)
+            self._grip_vuelta.extend(validos)
+            if not self._pico_fijado:
+                self._grip_calibracion.extend(validos)
+                if self._lap_calibracion is None:
+                    self._lap_calibracion = self.lap
+                vueltas = (
+                    self.lap - self._lap_calibracion
+                    if self.lap is not None and self._lap_calibracion is not None
+                    else 0
                 )
-            # si no hay muestras suficientes se queda el maximo provisional
-        self._muestras_pico = {w: [] for w in RUEDAS}
-        self._vueltas_calib = set()
-        self._calibrando_pico = False
+                congelar = (
+                    vueltas >= PICO_CALIBRACION_VUELTAS
+                    or len(self._grip_calibracion) >= PICO_MAX_MUESTRAS
+                )
+                # Recalcular el percentil en cada muestra sería costoso a 100 Hz:
+                # se refresca al arrancar (para no dejar NaN tras un reinicio),
+                # cada 100 valores y al congelar el pico.
+                if (
+                    congelar
+                    or self.pico <= 0.0
+                    or len(self._grip_calibracion) % 100 == 0
+                ):
+                    self.pico = self._pico_robusto()
+                if congelar:
+                    self._pico_fijado = True
+            for w in RUEDAS:
+                g = grips[w]
+                self.deg_actual[w] = (
+                    float(np.clip((self.pico - g) / self.pico, 0.0, 1.0))
+                    if g is not None and g > 0 and self.pico > 0.0
+                    else float("nan")
+                )
+        else:
+            if self.pico > 0.0:
+                # Sin señal de grip la calibración anterior ya no es válida.
+                self._reiniciar_pico(self.lap)
+            d = _num(m.get("degradacion"))
+            self._modo = "verdad" if d is not None else "none"
+            valor = d if d is not None else float("nan")
+            for w in RUEDAS:
+                self.deg_actual[w] = valor
+
+        finitas = []
+        for w in RUEDAS:
+            v = self.deg_actual[w]
+            if v == v:
+                finitas.append(float(v))
+                self._suma_rueda[w] += float(v)
+                self._cuenta_rueda[w] += 1
+        media = float(np.mean(finitas)) if finitas else None
+        if media is not None:
+            self._suma += media
+            self._cuenta += 1
 
     def _cerrar_vuelta(self, lap: int) -> None:
         lap = int(lap)
-        por_rueda: dict[str, float] = {}
-        for w in RUEDAS:
-            if self._cuenta[w] > 0:
-                valor = self._suma[w] / self._cuenta[w]
-                por_rueda[w] = valor
-                self._por_vuelta_rueda[w][lap] = valor
-                self._n_lap_r[w].append(int(self._cuenta[w]))
-                self._filtros_r[w].agregar(valor)
-        if por_rueda:
-            valores = list(por_rueda.values())
-            agg = float(np.mean(valores))
-            self._por_vuelta[lap] = agg
-            self._n_lap.append(int(np.mean([self._cuenta[w] for w in por_rueda])))
-            self._filtro.agregar(agg)
-            self._registrar_verdad(lap, agg)
-        self._suma = {w: 0.0 for w in RUEDAS}
-        self._cuenta = {w: 0 for w in RUEDAS}
-        if self._calibrando_pico:
-            self._vueltas_calib.add(lap)
-            if len(self._vueltas_calib) >= self.VUELTAS_CALIB_PICO:
-                self._finalizar_calibracion_pico()
+        self._vueltas_contadas = max(self._vueltas_contadas, lap)
+        if self._cuenta > 0:
+            self._por_vuelta[lap] = self._suma / self._cuenta
+            self._n_por_vuelta[lap] = self._cuenta
+            self._filtro = self._paso_filtro(self._filtro, self._por_vuelta[lap])
+            self._n_filtrados += 1
+            for w in RUEDAS:
+                if self._cuenta_rueda[w] > 0:
+                    self._por_vuelta_rueda[w][lap] = self._suma_rueda[w] / self._cuenta_rueda[w]
+                    self._filtro_ruedas[w] = self._paso_filtro(
+                        self._filtro_ruedas[w], self._por_vuelta_rueda[w][lap]
+                    )
+        self._suma = 0.0
+        self._cuenta = 0
+        self._suma_rueda = {w: 0.0 for w in RUEDAS}
+        self._cuenta_rueda = {w: 0 for w in RUEDAS}
 
-    def _reiniciar_stint(self) -> None:
-        """Nueva sesion/stint (la vuelta retrocede, B10): se limpia la historia.
-
-        Se descarta la degradacion acumulada y se vuelve a calibrar el pico,
-        porque un reinicio de sesion implica neumaticos nuevos.
-        """
-        self._por_vuelta = {}
-        self._por_vuelta_rueda = {w: {} for w in RUEDAS}
-        self._suma = {w: 0.0 for w in RUEDAS}
-        self._cuenta = {w: 0 for w in RUEDAS}
-        self._n_lap = []
-        self._n_lap_r = {w: [] for w in RUEDAS}
-        self._filtro.reiniciar()
-        for w in RUEDAS:
-            self._filtros_r[w].reiniciar()
-        self._reiniciar_calibracion_pico()
-
-    def _registrar_verdad(self, lap: int, deg: float) -> None:
-        """Volcan la verdad derivada del grip al logger (A5, capturas AC)."""
-        if self.logger is None or self._modo != "verdad":
-            return
-        ts = self.ultimo.get("timestamp_s") if self.ultimo else None
-        try:
-            self.logger.registrar_degradacion(ts, lap, deg)
-        except Exception:  # noqa: BLE001 - el logger no debe frenar el motor
-            pass
+    def cerrar_vuelta_actual(self) -> int | None:
+        """Cierra la vuelta en curso y devuelve su numero, o None si no hay vuelta."""
+        with self._lock:
+            if self.lap is None:
+                return None
+            lap_cerrada = self._vueltas_contadas + 1
+            self._cerrar_vuelta(lap_cerrada)
+            self._detectar_neumaticos(lap_cerrada)
+            self._grip_vuelta.clear()
+            self._last_time_prev = None
+            return lap_cerrada
 
     # --- estado ---
     def estado(self) -> dict:
@@ -299,15 +291,15 @@ class MotorVivo:
             modo = self._modo
             lap = self.lap
             n = self.n
+            pico = self.pico
+            pico_fijado = self._pico_fijado
+            n_filtrados = self._n_filtrados
 
         degradacion = {w: _num(deg[w]) for w in RUEDAS}
         validos = [v for v in degradacion.values() if v is not None]
         media = float(np.mean(validos)) if validos else None
-
-        prediccion = self._predecir()
         ventana = self.bus.ultimas(self.W)
-        feats = self._features(ventana)
-        espectro = self._espectro(ventana)
+        prediccion = self._predecir()
 
         return {
             "activo": n > 0,
@@ -320,9 +312,16 @@ class MotorVivo:
             "degradacion": degradacion,
             "degradacion_media": None if media is None else round(media, 4),
             "degradacion_modo": modo,
+            "pico_grip": None if pico <= 0.0 else round(pico, 4),
+            "pico_fase": (
+                "fijado" if pico_fijado else ("calibrando" if pico > 0.0 else "sin_grip")
+            ),
             "prediccion": prediccion,
-            "features": feats,
-            "espectro": espectro,
+            "vueltas_cerradas": n_filtrados,
+            "vueltas_para_predecir": MIN_VUELTAS_PREDICCION,
+            "prediccion_lista": bool(prediccion.get("laps_pred")),
+            "features": self._features(ventana),
+            "espectro": self._espectro(ventana),
             "canales": self._canales(),
         }
 
@@ -337,7 +336,7 @@ class MotorVivo:
             "n": len(muestras),
         }
 
-    # --- calculos ---
+    # --- cálculos ---
     def _hay(self, col: str) -> bool:
         with self._lock:
             return bool(self.ultimo and col in self.ultimo)
@@ -354,8 +353,7 @@ class MotorVivo:
         if not all(c in ventana[0] for c in cols):
             return None
         df = pd.DataFrame(ventana)
-        laps = df["lap"].to_numpy()
-        if len(np.unique(laps)) != 1:
+        if len(np.unique(df["lap"].to_numpy())) != 1:
             return None
         datos = df[cols].to_numpy(dtype=float)
         if not np.isfinite(datos).all():
@@ -370,8 +368,9 @@ class MotorVivo:
         canal = "wheel_slip_fl"
         if len(ventana) < max(16, self.nperseg):
             return None
-        x = np.array([m.get(canal, np.nan) for m in ventana], dtype=float)
-        x = _rellenar_huecos(x)
+        x = _rellenar_huecos(
+            np.array([m.get(canal, np.nan) for m in ventana], dtype=float)
+        )
         if x is None or x.size < 16:
             return None
         nps = int(min(self.nperseg, x.size))
@@ -382,209 +381,132 @@ class MotorVivo:
             "psd_db": [round(float(10.0 * np.log10(max(v, 1e-20))), 3) for v in psd],
         }
 
-    def _pred_serie(self, filtro, serie, parcial, n_actual, n_ref) -> dict:
-        """Prediccion de una serie (agregada o por rueda) con Kalman incremental.
+    def _r_vuelta_parcial(self, cuenta: int, n_por_vuelta: dict[int, int]) -> float:
+        """R de la vuelta en curso: R al cerrarse, hasta factor·R al empezar."""
+        referencia = float(np.median(list(n_por_vuelta.values()))) if n_por_vuelta else 0.0
+        fraccion = min(1.0, cuenta / referencia) if referencia > 0 else 0.0
+        r = float(self._kal.R[0, 0])
+        return r * (1.0 + (self._r_parcial_factor - 1.0) * (1.0 - fraccion))
 
-        ``parcial`` es ``(lap, valor)`` de la vuelta en curso, que entra como
-        ultima observacion con un ``R`` mayor (media incompleta y ruidosa, B4).
-        """
-        laps_obs = sorted(serie)
-        obs = [serie[l] for l in laps_obs]
-        if parcial is not None:
-            laps_obs = laps_obs + [int(parcial[0])]
-            obs = obs + [float(parcial[1])]
+    def _estado_con_parcial(self, estado: dict, obs: float | None, r: float) -> dict:
+        if obs is None:
+            return estado
+        # `_paso_filtro` copia x/P: la predicción no contamina el estado confirmado.
+        return self._paso_filtro(estado, obs, r=r)
+
+    def _predecir(self) -> dict:
+        with self._lock:
+            serie = dict(self._por_vuelta)
+            por_rueda = {w: dict(self._por_vuelta_rueda[w]) for w in RUEDAS}
+            n_por_vuelta = dict(self._n_por_vuelta)
+            estado = self._filtro
+            estados_rueda = dict(self._filtro_ruedas)
+            n_filtrados = self._n_filtrados
+            cuenta = self._cuenta
+            suma = self._suma
+            cuenta_rueda = dict(self._cuenta_rueda)
+            suma_rueda = dict(self._suma_rueda)
+
+        laps = sorted(serie)
+        obs = [serie[l] for l in laps]
         salida = {
-            "laps_obs": [int(l) for l in laps_obs],
+            "laps_obs": laps,
             "obs": [round(float(v), 4) for v in obs],
             "media": [],
             "banda_inf": [],
             "banda_sup": [],
             "laps_pred": [],
+            "por_rueda": {
+                w: {"media": [], "banda_inf": [], "banda_sup": []} for w in RUEDAS
+            },
         }
-        if len(obs) < 3:
+        if n_filtrados < MIN_VUELTAS_PREDICCION or estado is None:
             return salida
-        snap = filtro.estado_actual()
-        if snap is None:
-            return salida
-        x, P, nivel_prev = snap
-        if parcial is not None:
-            x, P = filtro.kal.paso(
-                x,
-                P,
-                float(parcial[1]),
-                r=self._r_parcial(filtro, n_actual, n_ref),
-                nivel_prev=nivel_prev,
-            )
-        medias, var = filtro.kal.predecir({"x": x, "P": P}, self.anticipacion)
-        z = float(self.cfg["evaluacion"]["z"])
+
+        r_parcial = self._r_vuelta_parcial(cuenta, n_por_vuelta)
+        parcial = suma / cuenta if cuenta > 0 else None
+        medias, var = self._kal.predecir(
+            self._estado_con_parcial(estado, parcial, r_parcial), self.anticipacion
+        )
         desv = np.sqrt(np.maximum(var, 0.0))
-        salida["laps_pred"] = [int(laps_obs[-1] + i + 1) for i in range(self.anticipacion)]
+        salida["laps_pred"] = [laps[-1] + i + 1 for i in range(self.anticipacion)]
         salida["media"] = [round(float(v), 4) for v in medias]
-        salida["banda_inf"] = [round(float(v - z * d), 4) for v, d in zip(medias, desv)]
-        salida["banda_sup"] = [round(float(v + z * d), 4) for v, d in zip(medias, desv)]
+        salida["banda_inf"] = [
+            round(float(v - self._z * d), 4) for v, d in zip(medias, desv)
+        ]
+        salida["banda_sup"] = [
+            round(float(v + self._z * d), 4) for v, d in zip(medias, desv)
+        ]
+
+        for w in RUEDAS:
+            ew = estados_rueda[w]
+            if ew is None or len(por_rueda[w]) < 2:
+                continue
+            pw = suma_rueda[w] / cuenta_rueda[w] if cuenta_rueda[w] > 0 else None
+            mw, vw = self._kal.predecir(
+                self._estado_con_parcial(ew, pw, r_parcial), self.anticipacion
+            )
+            dw = np.sqrt(np.maximum(vw, 0.0))
+            salida["por_rueda"][w] = {
+                "media": [round(float(v), 4) for v in mw],
+                "banda_inf": [
+                    round(float(v - self._z * d), 4) for v, d in zip(mw, dw)
+                ],
+                "banda_sup": [
+                    round(float(v + self._z * d), 4) for v, d in zip(mw, dw)
+                ],
+            }
         return salida
-
-    def _r_parcial(self, filtro, n_actual, n_ref) -> float:
-        """R de la vuelta en curso: crece cuando hay pocas muestras (B4).
-
-        La varianza de una media parcial escala con ``1/n``; escalar ``R`` con
-        ``n_ref / n_actual`` evita que una vuelta recien empezada mueva el filtro
-        tanto como una vuelta completa.
-        """
-        base = float(filtro.kal.R[0, 0])
-        try:
-            n_actual = float(n_actual)
-            n_ref = float(n_ref) if n_ref else 0.0
-        except (TypeError, ValueError):
-            return base * self.R_PARCIAL_MAX
-        if n_actual <= 0 or n_ref <= 0:
-            return base * self.R_PARCIAL_MAX
-        return base * min(self.R_PARCIAL_MAX, n_ref / n_actual)
-
-    def _predecir(self) -> dict:
-        # Todo el calculo se hace bajo el lock: las series y el estado del
-        # Kalman deben corresponder al mismo instante. Copiar las series y
-        # leer ``estado_actual()`` fuera del lock dejaba una carrera (una
-        # vuelta cerrada entre ambas lecturas desfasaba las etiquetas).
-        with self._lock:
-            lap = self.lap
-            por_vuelta = dict(self._por_vuelta)
-            por_vuelta_rueda = {w: dict(self._por_vuelta_rueda[w]) for w in RUEDAS}
-            actual = {
-                w: self._suma[w] / self._cuenta[w] for w in RUEDAS if self._cuenta[w] > 0
-            }
-            n_ref = float(np.median(self._n_lap)) if self._n_lap else None
-            n_ref_r = {
-                w: (float(np.median(self._n_lap_r[w])) if self._n_lap_r[w] else None)
-                for w in RUEDAS
-            }
-            cuentas = dict(self._cuenta)
-
-            lap_actual = int(lap) if lap is not None else None
-            hay_parcial = (
-                bool(actual) and lap_actual is not None and lap_actual not in por_vuelta
-            )
-
-            parcial = None
-            if hay_parcial and self._filtro.n > 0:
-                parcial = (lap_actual, float(np.mean(list(actual.values()))))
-            n_actual_agg = float(np.mean(list(cuentas.values()))) if cuentas else 0.0
-            salida = self._pred_serie(
-                self._filtro, por_vuelta, parcial, n_actual_agg, n_ref
-            )
-
-            por_rueda: dict[str, dict] = {}
-            for w in RUEDAS:
-                serie = por_vuelta_rueda[w]
-                if not serie:
-                    continue
-                part = None
-                if w in actual and lap_actual is not None and lap_actual not in serie:
-                    part = (lap_actual, float(actual[w]))
-                por_rueda[w] = self._pred_serie(
-                    self._filtros_r[w], serie, part, cuentas.get(w, 0), n_ref_r[w]
-                )
-            salida["por_rueda"] = por_rueda
-            return salida
 
 
 class LoggerVivo:
-    """Escribe el CSV **crudo** (esquema + extras) y su ``_verdad.csv`` si hay etiqueta.
+    """Escribe el CSV **crudo** con el esquema del proyecto y los extras de A5.
 
-    El logger debe suscribirse a la fuente **antes** del acondicionador
-    (``Fuente.suscribir_crudo``), no al bus: si recibe la señal ya filtrada y
-    decimada, reprocesarla en batch aplica un segundo filtro y una segunda
-    detección de outliers (A1, D7).
+    El logger se suscribe a la fuente **antes** del acondicionador
+    (``Fuente.suscribir_crudo``): reprocesar datos ya filtrados aplicaría un
+    segundo filtro y una segunda detección de outliers (D7).
     """
 
-    #: Columnas extra del esquema (A5): identificador de paquete y la verdad
-    #: derivada del grip, para que las capturas de AC queden etiquetadas.
     COLUMNAS_EXTRA = ("packetId", "grip_fl", "grip_fr", "grip_rl", "grip_rr", "degradacion")
 
-    def __init__(self, dir_salida: str | Path, nombre: str, registrar_verdad: bool = True):
+    def __init__(self, dir_salida: str | Path, nombre: str):
         self.dir = Path(dir_salida)
         self.dir.mkdir(parents=True, exist_ok=True)
         self.nombre = nombre
         self.ruta = self.dir / f"{nombre}.csv"
-        self.ruta_verdad = self.dir / f"{nombre}_verdad.csv"
-        self.registrar_verdad = bool(registrar_verdad)
         self.columnas = columnas_esquema() + list(self.COLUMNAS_EXTRA)
         self._lock = threading.Lock()
-        # Apertura perezosa (B6): el archivo se crea en el primer registro, no
-        # al construir. Asi una fuente que nunca arranca no deja un CSV vacio.
+        # Apertura perezosa: una fuente que nunca arranca no deja CSV vacío.
         self._fh = None
         self._w = None
-        self._fh_verdad = None
-        self._w_verdad = None
         self._cerrado = False
         self.n = 0
-        self.n_verdad = 0
-
-    def _abrir_principal(self) -> None:
-        if self._fh is not None:
-            return
-        self._fh = open(self.ruta, "w", newline="", encoding="utf-8")
-        self._w = csv.writer(self._fh)
-        self._w.writerow(self.columnas)
-
-    def _abrir_verdad(self) -> None:
-        if self._fh_verdad is not None:
-            return
-        self._fh_verdad = open(self.ruta_verdad, "w", newline="", encoding="utf-8")
-        self._w_verdad = csv.writer(self._fh_verdad)
-        self._w_verdad.writerow(["timestamp_s", "lap", "degradacion"])
 
     def registrar(self, m: dict) -> None:
         with self._lock:
-            if self._cerrado:
-                return  # escritura tardia tras cerrar: se ignora (B11)
-            if not all(c in m for c in columnas_esquema()):
+            if self._cerrado or not all(c in m for c in columnas_esquema()):
                 return
-            self._abrir_principal()
+            if self._fh is None:
+                self._fh = open(self.ruta, "w", newline="", encoding="utf-8")
+                self._w = csv.writer(self._fh)
+                self._w.writerow(self.columnas)
             self._w.writerow([_csv(m.get(c)) for c in self.columnas])
             self.n += 1
-            if self.registrar_verdad and "degradacion" in m and m["degradacion"] is not None:
-                self._abrir_verdad()
-                self._w_verdad.writerow(
-                    [_csv(m.get("timestamp_s")), _csv(m.get("lap")), _csv(m.get("degradacion"))]
-                )
-                self.n_verdad += 1
-            self._flushear()
-
-    def registrar_degradacion(self, timestamp_s, lap, degradacion) -> None:
-        """Volcan por vuelta de la verdad derivada del grip (A5)."""
-        with self._lock:
-            if self._cerrado or not self.registrar_verdad or degradacion is None:
-                return
-            self._abrir_verdad()
-            self._w_verdad.writerow([_csv(timestamp_s), _csv(lap), _csv(degradacion)])
-            self.n_verdad += 1
-            self._flushear()
-
-    def _flushear(self) -> None:
-        if self.n % 100 == 0:
-            if self._fh is not None:
+            if self.n % 100 == 0:
                 self._fh.flush()
-            if self._fh_verdad is not None:
-                self._fh_verdad.flush()
 
     def cerrar(self) -> None:
         with self._lock:
             if self._cerrado:
                 return
             self._cerrado = True
-            for fh in (self._fh, self._fh_verdad):
-                if fh is not None:
-                    try:
-                        fh.flush()
-                        fh.close()
-                    except Exception:  # noqa: BLE001
-                        pass
-            self._fh = None
-            self._fh_verdad = None
-            # si no hubo verdad, no dejes un archivo con solo la cabecera
-            if self.registrar_verdad and self.n_verdad == 0 and self.ruta_verdad.exists():
-                self.ruta_verdad.unlink(missing_ok=True)
+            if self._fh is not None:
+                try:
+                    self._fh.flush()
+                    self._fh.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                self._fh = None
 
 
 def _num(v):

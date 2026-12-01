@@ -1,8 +1,4 @@
-"""Tests de los endpoints de modelos añadidos en la Etapa 3 (§3.2 y §3.5).
-
-Cubren el simulador de fallo de sensores y la dispersión/correlación de
-features, que completan los extras pendientes de la Etapa 2.
-"""
+"""Tests del simulador de fallo de sensores y de la lista de features (§3.5)."""
 
 from __future__ import annotations
 
@@ -12,36 +8,6 @@ def test_features_lista_no_vacia(cliente):
     assert len(lista) > 10
     assert "slip_mean_fl" in lista
     assert "degradacion" not in lista
-
-
-def test_dispersion_contra_degradacion(cliente):
-    r = cliente.get("/api/modelos/dispersion", params={"x": "grados_segundo_fl"})
-    assert r.status_code == 200, r.text
-    d = r.json()
-    assert d["x"] == "grados_segundo_fl"
-    assert d["y"] == "degradacion"
-    assert d["n"] == len(d["px"]) == len(d["py"]) == len(d["laps"])
-    assert d["n"] > 0
-    if d["corr"] is not None:
-        assert -1.0 <= d["corr"] <= 1.0
-        assert d["recta"] is not None
-
-
-def test_dispersion_feature_desconocida(cliente):
-    r = cliente.get("/api/modelos/dispersion", params={"x": "no_existe"})
-    assert r.status_code == 422
-
-
-def test_correlacion_incluye_degradacion(cliente):
-    c = cliente.get("/api/modelos/correlacion").json()
-    assert "degradacion" in c["etiquetas"]
-    n = len(c["etiquetas"])
-    assert len(c["matriz"]) == n
-    assert all(len(fila) == n for fila in c["matriz"])
-    # la diagonal es 1 (correlacion de una variable consigo misma)
-    for i in range(n):
-        if c["matriz"][i][i] is not None:
-            assert abs(c["matriz"][i][i] - 1.0) < 1e-9
 
 
 def test_sensores_baseline_sin_fallos(cliente):
@@ -87,4 +53,73 @@ def test_sensores_todas_las_features_falla(cliente):
         )
     ]
     r = cliente.post("/api/modelos/sensores", json={"caidos": caidos})
+    assert r.status_code == 422
+
+
+def test_sensores_individuales_tienen_resultado_propio(cliente):
+    caidos = [
+        {"canal": "wheel_slip", "rueda": "fl"},
+        {"canal": "temp_core_c", "rueda": "fl"},
+    ]
+    r = cliente.post(
+        "/api/modelos/sensores", json={"caidos": caidos, "modo": "individual"}
+    )
+    assert r.status_code == 200
+    datos = r.json()
+    assert datos["modo"] == "individual"
+    assert len(datos["resultados"]) == 2
+    assert [f["caidos"][0]["canal"] for f in datos["resultados"]] == [
+        "wheel_slip",
+        "temp_core_c",
+    ]
+    assert all(f["mae_base"] == datos["mae_base"] for f in datos["resultados"])
+    assert all(f["laps_test"] == datos["laps_test"] for f in datos["resultados"])
+    slip, temp = datos["resultados"]
+    assert any(c.startswith("slip_") for c in slip["columnas_quitadas"])
+    assert any(c.startswith("temp_") for c in temp["columnas_quitadas"])
+    assert not set(slip["columnas_quitadas"]) & set(temp["columnas_quitadas"])
+    assert "mae" in slip and "mae" in temp
+    assert "delta" in slip and "delta" in temp
+
+
+def test_sensores_combinado_no_se_reparte_entre_sensores(cliente):
+    caidos = [
+        {"canal": "wheel_slip", "rueda": "fl"},
+        {"canal": "temp_core_c", "rueda": "fl"},
+    ]
+    individual = cliente.post(
+        "/api/modelos/sensores", json={"caidos": caidos, "modo": "individual"}
+    ).json()
+    combinado = cliente.post(
+        "/api/modelos/sensores", json={"caidos": caidos, "modo": "combinado"}
+    ).json()
+    assert combinado["modo"] == "combinado"
+    assert len(combinado["resultados"]) == 1
+    quitadas_individual = set()
+    for fila in individual["resultados"]:
+        quitadas_individual.update(fila["columnas_quitadas"])
+    assert set(combinado["columnas_quitadas"]) == quitadas_individual
+    assert combinado["n_features"] < min(
+        f["n_features"] for f in individual["resultados"]
+    )
+    assert combinado["mae"] == combinado["resultados"][0]["mae"]
+
+
+def test_sensores_individual_presion_es_inocuo(cliente):
+    datos = cliente.post(
+        "/api/modelos/sensores",
+        json={
+            "caidos": [{"canal": "pressure_psi", "rueda": "fr"}],
+            "modo": "individual",
+        },
+    ).json()
+    fila = datos["resultados"][0]
+    assert fila["columnas_quitadas"] == []
+    assert fila["n_features"] == datos["n_features_base"]
+    assert abs(fila["delta"]) < 1e-12
+    assert fila["error"] is None
+
+
+def test_sensores_modo_invalido(cliente):
+    r = cliente.post("/api/modelos/sensores", json={"modo": "inexistente"})
     assert r.status_code == 422

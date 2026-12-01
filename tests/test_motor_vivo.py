@@ -1,4 +1,4 @@
-"""Tests del motor de analisis en vivo y del logger CSV (Etapa 3)."""
+"""Tests del motor de análisis en vivo y del logger CSV (Etapa 3)."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import pandas as pd
 from telemetria.adquisicion.fuentes import BusTiempoReal
 from telemetria.adquisicion.motor_vivo import LoggerVivo, MotorVivo
 from telemetria.pipeline.config import columnas_esquema
+from telemetria.pipeline.modelo import KalmanDegradacion
 
 RUEDAS = ("fl", "fr", "rl", "rr")
 
@@ -34,7 +35,7 @@ def _muestra(i, lap, grip, degradacion=None):
     return m
 
 
-def test_degradacion_desde_grip_autocalibrado(cfg):
+def test_degradacion_desde_grip(cfg):
     bus = BusTiempoReal(max_muestras=100000)
     motor = MotorVivo(cfg, bus, fuente="ac")
     # el pico de grip se alcanza al calentar; luego cae
@@ -43,9 +44,8 @@ def test_degradacion_desde_grip_autocalibrado(cfg):
         bus.publicar(_muestra(i, lap=1 + i // 1000, grip=grip))
     estado = motor.estado()
     assert estado["degradacion_modo"] == "verdad"
-    # al final el grip bajo: degradacion > 0
-    assert estado["degradacion"]["fl"] > 0.0
-    assert 0.0 <= estado["degradacion"]["fl"] <= 1.0
+    assert 0.0 < estado["degradacion"]["fl"] <= 1.0
+    assert 0.0 < estado["degradacion_media"] <= 1.0
 
 
 def test_degradacion_desde_columna_inyectada(cfg):
@@ -57,7 +57,6 @@ def test_degradacion_desde_columna_inyectada(cfg):
     estado = motor.estado()
     assert estado["degradacion_modo"] == "verdad"
     assert estado["degradacion"]["rr"] == estado["degradacion"]["fl"]
-    assert estado["degradacion"]["fl"] is not None
     assert estado["degradacion"]["fl"] > 0.9
 
 
@@ -71,67 +70,20 @@ def test_grip_nan_cae_a_columna_inyectada(cfg):
         )
     estado = motor.estado()
     assert estado["degradacion_modo"] == "verdad"
-    assert estado["degradacion"]["fl"] is not None
     assert estado["degradacion"]["fl"] > 0.9
-
-
-def test_pico_ignora_espurio_aislado(cfg):
-    """Un pico espurio (una muestra) no fija el pico: lo corrige el P95."""
-    bus = BusTiempoReal(max_muestras=100000)
-    motor = MotorVivo(cfg, bus, fuente="ac")
-    i = 0
-    for lap in range(1, 7):  # 6 vueltas -> se cierran 5 y se calibra
-        for k in range(200):
-            grip = 0.99
-            if lap == 2 and k == 50:
-                grip = 0.9999  # espurio de una sola muestra
-            bus.publicar(_muestra(i, lap=lap, grip=grip))
-            i += 1
-    assert motor._calibrando_pico is False
-    # el pico es P95 (~0.99), no el espurio 0.9999
-    assert motor.pico["fl"] < 0.995
-
-
-def test_reinicio_pico_por_cambio_neumaticos(cfg):
-    """Si el grip vuelve a subir (neumaticos nuevos), se recalibra el pico."""
-    bus = BusTiempoReal(max_muestras=100000)
-    motor = MotorVivo(cfg, bus, fuente="ac")
-    i = 0
-    for lap in range(1, 7):  # set 1: grip ~1.0, se calibra el pico
-        for _ in range(200):
-            bus.publicar(_muestra(i, lap=lap, grip=1.0))
-            i += 1
-    assert motor._calibrando_pico is False
-    assert abs(motor.pico["fl"] - 1.0) < 1e-6
-    # desgaste del set 1 (mismo lap: no cierra vuelta)
-    for _ in range(200):
-        bus.publicar(_muestra(i, lap=7, grip=0.85))
-        i += 1
-    assert motor.deg_actual["fl"] > 0.1
-    # cambio de neumaticos: el grip salta a ~1.0 otra vez
-    for _ in range(100):
-        bus.publicar(_muestra(i, lap=7, grip=1.0))
-        i += 1
-    assert motor._calibrando_pico is True
-    # con el set nuevo (provisional) la degradacion vuelve a ~0
-    assert motor.deg_actual["fl"] < 0.05
 
 
 def test_prediccion_tras_varias_vueltas(cfg):
     bus = BusTiempoReal(max_muestras=100000)
     motor = MotorVivo(cfg, bus, fuente="seco")
-    # 6 vueltas con degradacion creciente
     i = 0
     for lap in range(1, 7):
         for _ in range(1000):
             bus.publicar(_muestra(i, lap=lap, grip=0.0, degradacion=0.05 * lap))
             i += 1
-    estado = motor.estado()
-    pred = estado["prediccion"]
-    assert pred is not None
+    pred = motor.estado()["prediccion"]
     assert len(pred["laps_pred"]) == cfg["vivo"]["anticipacion_vueltas"]
     assert len(pred["media"]) == len(pred["laps_pred"])
-    # la prediccion debe continuar la tendencia creciente
     assert pred["media"][-1] >= pred["media"][0]
 
 
@@ -141,10 +93,12 @@ def test_estado_sin_datos(cfg):
     estado = motor.estado()
     assert estado["activo"] is False
     assert estado["n"] == 0
-    assert estado["prediccion"] is None or estado["prediccion"]["media"] == []
+    assert estado["prediccion"]["media"] == []
+    assert estado["pico_grip"] is None
+    assert estado["pico_fase"] == "sin_grip"
 
 
-def test_logger_escribe_esquema_y_verdad(tmp_path):
+def test_logger_escribe_esquema(tmp_path):
     logger = LoggerVivo(tmp_path, "captura")
     for i in range(10):
         logger.registrar(_muestra(i, lap=1, grip=0.99, degradacion=0.01 * i))
@@ -152,8 +106,6 @@ def test_logger_escribe_esquema_y_verdad(tmp_path):
     crudo = pd.read_csv(logger.ruta)
     assert list(crudo.columns) == columnas_esquema() + list(LoggerVivo.COLUMNAS_EXTRA)
     assert len(crudo) == 10
-    verdad = pd.read_csv(logger.ruta_verdad)
-    assert list(verdad.columns) == ["timestamp_s", "lap", "degradacion"]
 
 
 def test_logger_guarda_grip_y_degradacion(tmp_path):
@@ -163,33 +115,12 @@ def test_logger_guarda_grip_y_degradacion(tmp_path):
     logger.cerrar()
     crudo = pd.read_csv(logger.ruta)
     assert crudo["grip_fl"].notna().all()
-    assert crudo["degradacion"].isna().all()  # sin etiqueta -> vacio, no archivo verdad
-    assert not logger.ruta_verdad.exists()
-
-
-def test_logger_registrar_degradacion_verdad_ac(tmp_path):
-    logger = LoggerVivo(tmp_path, "ac")
-    for i in range(5):
-        logger.registrar(_muestra(i, lap=1, grip=0.95))
-    logger.registrar_degradacion(1.23, 1, 0.05)
-    logger.cerrar()
-    verdad = pd.read_csv(logger.ruta_verdad)
-    assert len(verdad) == 1
-    assert verdad["degradacion"].iloc[0] == 0.05
-
-
-def test_logger_sin_verdad_no_deja_archivo(tmp_path):
-    logger = LoggerVivo(tmp_path, "sin_verdad")
-    for i in range(5):
-        logger.registrar(_muestra(i, lap=1, grip=0.99))
-    logger.cerrar()
-    assert logger.ruta.exists()
-    assert not logger.ruta_verdad.exists()
+    assert crudo["degradacion"].isna().all()  # sin etiqueta -> vacio
 
 
 def test_logger_crea_archivo_al_primer_registro(tmp_path):
     """El CSV no existe hasta el primer registro: una fuente que no arranca
-    no deja un archivo con solo la cabecera (B6)."""
+    no deja un archivo con solo la cabecera."""
     logger = LoggerVivo(tmp_path, "perezoso")
     assert not logger.ruta.exists()
     logger.registrar(_muestra(0, lap=1, grip=0.95))
@@ -198,77 +129,30 @@ def test_logger_crea_archivo_al_primer_registro(tmp_path):
 
 
 def test_logger_ignora_escritura_tras_cerrar(tmp_path):
-    """Escribir despues de cerrar no lanza: escritura tardia de un hilo (B11)."""
+    """Escribir despues de cerrar no lanza: escritura tardia de un hilo."""
     logger = LoggerVivo(tmp_path, "tardia")
     logger.registrar(_muestra(0, lap=1, grip=0.95))
     logger.cerrar()
     n = logger.n
     logger.registrar(_muestra(1, lap=1, grip=0.95))  # no debe lanzar ni crecer
-    logger.registrar_degradacion(1.0, 1, 0.1)
     assert logger.n == n
 
 
-# --- Bloque 3: prediccion, espectro y reinicio de stint --------------------
-def test_filtro_incremental_equivale_a_filtrar(cfg):
-    """El Kalman incremental del motor reproduce el filtrado completo (B5)."""
-    from telemetria.adquisicion.motor_vivo import _FiltroKalmanVivo
-    from telemetria.pipeline.modelo import KalmanDegradacion
-
-    obs = [0.05, 0.11, 0.14, 0.20, 0.27, 0.31]
-    kc = cfg["modelo"]["kalman"]
-    kal = KalmanDegradacion(
-        float(kc["q_nivel"]), float(kc["q_pendiente"]), float(kc["r"]), monotono=True
-    )
-    res = kal.filtrar(obs)
-    filtro = _FiltroKalmanVivo(cfg)
-    for o in obs:
-        filtro.agregar(o)
-    x, P, _ = filtro.estado_actual()
-    assert np.allclose(x, res["x"])
-    assert np.allclose(P, res["P"])
-    m1, v1 = kal.predecir(res, 3)
-    m2, v2 = filtro.kal.predecir({"x": x, "P": P}, 3)
-    assert np.allclose(m1, m2) and np.allclose(v1, v2)
-
-
-def test_prediccion_por_rueda_no_enmascara(cfg):
-    """Una rueda que se degrada mas se ve en su propia prediccion (B4)."""
-    bus = BusTiempoReal(max_muestras=100000)
-    motor = MotorVivo(cfg, bus, fuente="ac")
-    i = 0
-    for lap in range(1, 7):
-        for _ in range(1000):
-            m = _muestra(i, lap=lap, grip=1.0)
-            m["grip_fl"] = 1.0 - 0.02 * lap  # se degrada poco
-            m["grip_rr"] = 1.0 - 0.06 * lap  # se degrada mucho mas
-            bus.publicar(m)
-            i += 1
-    pred = motor.estado()["prediccion"]
-    assert "por_rueda" in pred
-    assert set(pred["por_rueda"]) == set(RUEDAS)
-    fl = pred["por_rueda"]["fl"]["media"][-1]
-    rr = pred["por_rueda"]["rr"]["media"][-1]
-    assert rr > fl  # la rueda que mas sufre no queda enmascarada por la media
-
-
 def test_reinicio_stint_al_retroceder_vuelta(cfg):
-    """Si la vuelta retrocede (nueva sesion) se limpia la historia (B10)."""
+    """Si la vuelta retrocede (nueva sesion) se limpia la historia."""
     bus = BusTiempoReal(max_muestras=100000)
     motor = MotorVivo(cfg, bus, fuente="seco")
     for lap in (1, 2, 3, 4):
         for _ in range(300):
             bus.publicar(_muestra(0, lap=lap, grip=0.0, degradacion=0.1 * lap))
     assert motor._por_vuelta  # hay historia acumulada
-    assert motor._filtro.n > 0
-    # reinicio de sesion: la vuelta vuelve a 1
     bus.publicar(_muestra(0, lap=1, grip=0.0, degradacion=0.0))
     assert motor._por_vuelta == {}
-    assert motor._filtro.n == 0
-    assert motor._calibrando_pico is True
+    assert motor._cuenta == 1  # la muestra nueva ya abre el acumulador
 
 
 def test_espectro_interpola_huecos(cfg):
-    """El Welch en vivo no debe concatenar muestras separadas por NaN (B9)."""
+    """El Welch en vivo no debe concatenar muestras separadas por NaN."""
     bus = BusTiempoReal(max_muestras=100000)
     motor = MotorVivo(cfg, bus, fuente="seco")
     ventana = []
@@ -283,10 +167,203 @@ def test_espectro_interpola_huecos(cfg):
 
 
 def test_features_no_vacias_con_ventana_2s(cfg):
-    """Con la ventana de 2 s las features en vivo dejan de ser None (D1)."""
+    """Con la ventana de 2 s las features en vivo dejan de ser None."""
     bus = BusTiempoReal(max_muestras=100000)
     motor = MotorVivo(cfg, bus, fuente="seco")
     assert motor.W == 200
     for i in range(motor.W):
         bus.publicar(_muestra(i, lap=1, grip=0.0, degradacion=0.0))
     assert motor.estado()["features"] is not None
+
+
+# --- B1: pico robusto y reiniciable ----------------------------------------
+def test_pico_robusto_ignora_spike_aislado(cfg):
+    """Un grip espurio no fija el pico de toda la sesión."""
+    bus = BusTiempoReal(max_muestras=100000)
+    motor = MotorVivo(cfg, bus, fuente="ac")
+    for i in range(200):
+        bus.publicar(_muestra(i, lap=1, grip=0.90))
+    bus.publicar(_muestra(200, lap=1, grip=1.00))  # spike aislado
+
+    estado = motor.estado()
+    assert estado["pico_fase"] == "calibrando"
+    assert estado["pico_grip"] is not None
+    assert estado["pico_grip"] < 0.92  # el P95 ignora el 1.00
+    assert estado["degradacion_media"] < 0.02
+
+
+def test_pico_se_congela_tras_cinco_vueltas(cfg):
+    """Tras calibrar, la degradación posterior no baja el pico."""
+    bus = BusTiempoReal(max_muestras=100000)
+    motor = MotorVivo(cfg, bus, fuente="ac")
+    i = 0
+    for lap in range(1, 7):
+        for _ in range(100):
+            bus.publicar(_muestra(i, lap=lap, grip=0.95))
+            i += 1
+    assert motor._pico_fijado is True
+    assert motor.estado()["pico_fase"] == "fijado"
+    pico = motor.pico
+    for _ in range(100):
+        bus.publicar(_muestra(i, lap=6, grip=0.80))
+        i += 1
+    assert motor.pico == pico
+    assert motor.estado()["degradacion_media"] > 0.0
+
+
+def test_cambio_neumaticos_reinicia_pico(cfg):
+    """Una subida sostenida de grip entre vueltas recalibra el pico (B1)."""
+    bus = BusTiempoReal(max_muestras=100000)
+    motor = MotorVivo(cfg, bus, fuente="ac")
+    i = 0
+    for lap in range(1, 7):
+        for _ in range(100):
+            bus.publicar(_muestra(i, lap=lap, grip=0.90))
+            i += 1
+    assert motor._pico_fijado is True
+
+    for _ in range(100):
+        bus.publicar(_muestra(i, lap=7, grip=0.99))  # neumáticos nuevos
+        i += 1
+    assert motor._pico_fijado is True  # todavía no se ha cerrado la vuelta
+
+    bus.publicar(_muestra(i, lap=8, grip=0.99))
+    assert motor._pico_fijado is False
+    assert motor._lap_calibracion == 8
+    assert motor.estado()["pico_fase"] == "calibrando"
+
+
+def test_retroceso_vuelta_reinicia_pico(cfg):
+    """Una nueva sesión (vuelta retrocede) descarta la calibración anterior."""
+    bus = BusTiempoReal(max_muestras=100000)
+    motor = MotorVivo(cfg, bus, fuente="ac")
+    i = 0
+    for lap in range(1, 7):
+        for _ in range(100):
+            bus.publicar(_muestra(i, lap=lap, grip=0.95))
+            i += 1
+    assert motor._pico_fijado is True
+
+    bus.publicar(_muestra(0, lap=1, grip=0.95))
+    assert motor._pico_fijado is False
+    assert motor._lap_calibracion == 1
+    assert motor.estado()["pico_fase"] == "calibrando"
+
+
+# --- B4/B5: Kalman incremental, R parcial y predicción por rueda -----------
+def _alimentar_vueltas(bus, motor, degradacion, vueltas=5, muestras=100):
+    i = 0
+    for lap in range(1, vueltas + 1):
+        for _ in range(muestras):
+            bus.publicar(
+                _muestra(i, lap=lap, grip=0.0, degradacion=degradacion(lap))
+            )
+            i += 1
+    return i
+
+
+def test_kalman_incremental_equivale_a_filtrar(cfg):
+    """Avanzar por vuelta cerrada da el mismo x/P que refiltrar la serie."""
+    bus = BusTiempoReal(max_muestras=100000)
+    motor = MotorVivo(cfg, bus, fuente="seco")
+    i = _alimentar_vueltas(bus, motor, lambda lap: 0.05 * lap)
+    bus.publicar(_muestra(i, lap=6, grip=0.0, degradacion=0.30))  # cierra la 5
+
+    kc = cfg["modelo"]["kalman"]
+    ref = KalmanDegradacion(
+        kc["q_nivel"], kc["q_pendiente"], kc["r"], monotono=kc.get("monotono", True)
+    ).filtrar([0.05 * lap for lap in range(1, 6)])
+    np.testing.assert_allclose(motor._filtro["x"], ref["x"])
+    np.testing.assert_allclose(motor._filtro["P"], ref["P"])
+
+
+def test_estado_no_refiltra_el_kalman(cfg, monkeypatch):
+    """`estado()` consulta el estado incremental en vez de reconstruirlo."""
+    bus = BusTiempoReal(max_muestras=100000)
+    motor = MotorVivo(cfg, bus, fuente="seco")
+    _alimentar_vueltas(bus, motor, lambda lap: 0.05 * lap)
+
+    def fallar(*args, **kwargs):
+        raise AssertionError("filtrar() no debe llamarse desde estado()")
+
+    monkeypatch.setattr(motor._kal, "filtrar", fallar)
+    assert motor.estado()["prediccion"]["media"]
+
+
+def test_r_vuelta_parcial_modera_salto_y_ensancha_banda(cfg):
+    """Más R para la vuelta a medias: menos peso en el salto y más incertidumbre."""
+    predicciones = []
+    for factor in (4.0, 1.0):
+        bus = BusTiempoReal(max_muestras=100000)
+        motor = MotorVivo(cfg, bus, fuente="seco")
+        motor._r_parcial_factor = factor
+        i = _alimentar_vueltas(bus, motor, lambda lap: 0.05 * lap)
+        for _ in range(20):  # vuelta 6 al 20 %, con un salto espurio
+            bus.publicar(_muestra(i, lap=6, grip=0.0, degradacion=0.90))
+            i += 1
+        pred = motor.estado()["prediccion"]
+        # una segunda consulta no debe acumular la vuelta parcial
+        assert motor.estado()["prediccion"]["media"] == pred["media"]
+        predicciones.append(pred)
+
+    amplio, estrecho = predicciones
+    assert amplio["media"][-1] < estrecho["media"][-1]
+    ancho_amplio = amplio["banda_sup"][-1] - amplio["banda_inf"][-1]
+    ancho_estrecho = estrecho["banda_sup"][-1] - estrecho["banda_inf"][-1]
+    assert ancho_amplio > ancho_estrecho
+
+
+def test_prediccion_por_rueda_separa_la_rueda_degradada(cfg):
+    """Un Kalman por rueda evita que la media enmascare una rueda."""
+    bus = BusTiempoReal(max_muestras=100000)
+    motor = MotorVivo(cfg, bus, fuente="ac")
+    i = 0
+    for lap in range(1, 6):
+        for _ in range(100):
+            m = _muestra(i, lap=lap, grip=0.95)
+            m["grip_rr"] = 0.95 - 0.01 * lap
+            bus.publicar(m)
+            i += 1
+
+    pred = motor.estado()["prediccion"]
+    rr = pred["por_rueda"]["rr"]["media"][-1]
+    fl = pred["por_rueda"]["fl"]["media"][-1]
+    assert rr > fl
+    assert pred["media"][-1] > fl
+
+
+def test_reinicio_stint_limpia_kalman_y_por_rueda(cfg):
+    """Al retroceder la vuelta se descartan serie, filtros y predicción."""
+    bus = BusTiempoReal(max_muestras=100000)
+    motor = MotorVivo(cfg, bus, fuente="seco")
+    _alimentar_vueltas(bus, motor, lambda lap: 0.05 * lap)
+    assert motor._filtro is not None
+
+    bus.publicar(_muestra(0, lap=1, grip=0.0, degradacion=0.0))
+    pred = motor.estado()["prediccion"]
+    assert motor._filtro is None
+    assert motor._por_vuelta == {}
+    assert all(h == {} for h in motor._por_vuelta_rueda.values())
+    assert pred["media"] == []
+    assert all(p["media"] == [] for p in pred["por_rueda"].values())
+
+
+def test_cambio_neumaticos_reinicia_tambien_el_filtro(cfg):
+    """La nueva vida de neumáticos descarta la degradación histórica."""
+    bus = BusTiempoReal(max_muestras=100000)
+    motor = MotorVivo(cfg, bus, fuente="ac")
+    i = 0
+    for lap in range(1, 7):
+        for _ in range(100):
+            bus.publicar(_muestra(i, lap=lap, grip=0.90))
+            i += 1
+    assert motor._filtro is not None
+
+    for _ in range(100):
+        bus.publicar(_muestra(i, lap=7, grip=0.99))
+        i += 1
+    bus.publicar(_muestra(i, lap=8, grip=0.99))
+
+    assert motor._filtro is None
+    assert motor._por_vuelta == {}
+    assert motor.estado()["prediccion"]["media"] == []

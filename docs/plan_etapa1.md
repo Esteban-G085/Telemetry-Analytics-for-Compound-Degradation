@@ -106,7 +106,7 @@ Se usa si quieres controlar la frecuencia y el formato, o si la app F2 no te sir
 - Lee `acpmf_physics`, `acpmf_graphics` y `acpmf_static` (nombres para AC original; ACC usa los mismos nombres con otra estructura).
 - Necesitas las definiciones de la estructura de memoria de AC (por ejemplo, el archivo `sim_info.py` de la comunidad) para interpretar los bytes.
 - Escribe una fila por muestra en CSV con el esquema del proyecto.
-- Nota: la memoria compartida de AC **sí expone `tyreWear[4]`**, una señal de agarre/salud no monótona que la Etapa 3 usa como grip auto-calibrado (`(pico − grip)/pico`); ver `plan_etapa3.md` (D6). El proxy de tiempos sigue disponible para las fuentes que no traen desgaste.
+- Nota: la memoria compartida de AC **sí expone `tyreWear[4]`**, una señal de agarre/salud no monótona que la Etapa 3 usa como grip auto-calibrado (`(pico P95 − grip)/pico`); ver `plan_etapa3.md` (D6). El proxy de tiempos sigue disponible para las fuentes que no traen desgaste.
 - Referencia: el proyecto `glama.ai/mcp/servers/khlg0s4evt` lee estas mismas memorias compartidas de AC en Windows (verificar que el enlace siga vivo).
 
 ### F4. Datasets públicos de Hugging Face (datos reales de AC) — *fase posterior*
@@ -197,7 +197,11 @@ Esta parte cambia según la fuente:
 
 - **F1 (simulada):** la etiqueta es la degradación verdadera del generador, muestreada por muestra → escalar y etiquetar por ventana.
 - **F2 (Live Telemetry):** si el CSV trae `Tire wear (%)`, úsalo como etiqueta real (`wear%/100`). Recordar verificar si es acumulado de sesión. Es la mejor opción disponible.
-- **F3 y F4:** no tienen desgaste. Usa el proxy:
+- **F3 (logger propio):** la memoria de AC sí expone `tyreWear[4]`; la Etapa 3 lo
+  usa como grip auto-calibrado contra un pico P95 del stint (plan 3, D6). Si no
+  hay grip utilizable, la degradación queda en `NaN` y no se inventa una etiqueta
+  (D11).
+- **F4 (datasets públicos):** no traen desgaste. Usa el proxy:
   - [x] Calcular el tiempo por vuelta.
   - [x] **Corregir por combustible** con D7 (`t_corr = t − k_fuel · kg`); calibrar `k_fuel` por regresión en las primeras vueltas.
   - [x] Definir la vuelta de referencia (D8: mediana de las vueltas 1–3 corregidas) y calcular el delta por vuelta.

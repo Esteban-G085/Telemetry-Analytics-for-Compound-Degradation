@@ -10,7 +10,7 @@ como a la configuracion global de pyqtgraph.
 from __future__ import annotations
 
 import pyqtgraph as pg
-from PySide6.QtGui import QColor, QPalette
+from PySide6.QtGui import QColor, QPalette, QFont
 from PySide6.QtWidgets import QApplication
 
 # Paleta clara: una sola fuente de verdad para QSS, QPalette y pyqtgraph.
@@ -78,6 +78,12 @@ def aplicar_paleta_clara(app: QApplication | None = None) -> None:
         QPalette.ColorGroup.Disabled, QPalette.ColorRole.ButtonText, QColor(TEXTO_DESACTIVADO)
     )
     app.setPalette(paleta)
+
+    # Fuente base con tamano valido para evitar "QFont::setPointSize: Point size <= 0 (-1)"
+    fuente = app.font()
+    if fuente.pointSize() <= 0:
+        fuente.setPointSize(9)
+    app.setFont(fuente)
 
     # Fondo blanco y ejes oscuros para TODAS las graficas nuevas.
     pg.setConfigOption("background", PAPEL)

@@ -111,6 +111,22 @@ def resamplear(
     if "lap" in salida:
         # tras decimar, redondear de nuevo (puede haber quedado float por NaN)
         salida["lap"] = salida["lap"].ffill().bfill().round().astype(int)
+        # `lap` es una etiqueta, no una senal: el filtro antialias tiene un
+        # transitorio en los bordes que puede redondear a una vuelta que no
+        # existe (p. ej. 0 al final de una captura de una sola vuelta). Se
+        # conservan todas las vueltas reales del CSV y solo se corrige el
+        # valor cuando cae fuera de esa lista.
+        validos = np.unique(
+            np.rint(df["lap"].dropna().to_numpy(dtype=float)).astype(int)
+        )
+        if validos.size:
+            actual = salida["lap"].to_numpy(dtype=int)
+            indice = np.clip(np.searchsorted(validos, actual), 0, len(validos) - 1)
+            anterior = np.clip(indice - 1, 0, len(validos) - 1)
+            usar_anterior = np.abs(actual - validos[anterior]) <= np.abs(
+                validos[indice] - actual
+            )
+            salida["lap"] = np.where(usar_anterior, validos[anterior], validos[indice])
 
     return salida.reset_index(drop=True)
 

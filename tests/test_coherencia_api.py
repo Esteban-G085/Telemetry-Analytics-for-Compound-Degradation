@@ -122,14 +122,17 @@ def test_coherencia_del_espectro(cliente):
 
     x = sesion.limpio[canal].to_numpy(dtype=float)
     x = x[np.isfinite(x)]
-    n = int(min(sesion.cfg["features"]["welch_nperseg"], len(x)))
+    solicitado = int(sesion.cfg["features"]["welch_nperseg"])
+    n = int(min(solicitado, len(x)))
     freqs, psd = welch(x, fs=sesion.fs, nperseg=n, noverlap=n // 2)
 
     np.testing.assert_allclose(np.array(j["freqs"]), freqs, atol=1e-9)
     np.testing.assert_allclose(
         np.array(j["psd_limpio_db"]), 10 * np.log10(np.maximum(psd, 1e-20)), atol=1e-6
     )
-    assert j["nperseg"] == sesion.cfg["features"]["welch_nperseg"]
+    assert j["nperseg"] == n
+    assert j["nperseg_solicitado"] == solicitado
+    assert j["delta_f"] == round(sesion.fs / n, 4)
 
 
 # --------------------------------------------------------------------------
@@ -161,21 +164,3 @@ def test_referencia_documentada_sim_42(cliente_sim42):
     kalman = cliente_sim42.post("/api/modelos/kalman/estimar", json={}).json()
     assert kalman["metricas"]["mae"] == pytest.approx(0.0197, abs=5e-4)
     assert kalman["cobertura"] == pytest.approx(1.00, abs=1e-6)
-
-
-def test_stint_completo_recortado(cliente_sim42):
-    """El stint entero (211k muestras) viaja recortado a max_puntos (§3.1)."""
-    import time
-
-    t0 = time.perf_counter()
-    j = cliente_sim42.get(
-        "/api/telemetria/stint", params={"max_puntos": 5000}
-    ).json()
-    transcurrido = time.perf_counter() - t0
-
-    assert j["lap"] is None
-    assert j["downsample"] is True
-    assert j["n"] <= 5000
-    assert len(j["t"]) == len(j["series"]["speed_kmh"])
-    assert j["n_total"] > 200_000  # el stint real se reduce ~42x
-    assert transcurrido < 2.0  # sin bloquear el event loop de forma notable

@@ -133,3 +133,20 @@ def columnas_disponibles(sesion: Sesion) -> list[str]:
     """Columnas numericas que el dashboard puede graficar."""
     cols = [c for c in columnas_esquema() if c in sesion.limpio.columns]
     return cols
+
+
+def resumen(sesion: Sesion) -> dict:
+    """Metadatos de una sesion ya procesada (mismo formato en toda la API)."""
+    return {
+        "id": sesion.id,
+        "nombre": sesion.nombre,
+        "ruta": sesion.ruta,
+        "fs": sesion.fs,
+        "n_muestras": int(len(sesion.limpio)),
+        "n_ventanas": int(len(sesion.feats)),
+        "laps": sesion.laps,
+        "vueltas": sesion.vueltas_meta(),
+        "tiene_verdad": sesion.verdad is not None,
+        "registro": sesion.registro,
+        "canales": columnas_disponibles(sesion),
+    }
