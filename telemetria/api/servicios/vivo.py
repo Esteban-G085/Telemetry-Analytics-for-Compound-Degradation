@@ -7,6 +7,7 @@ reprocesable en ``data/vivo/``.
 
 from __future__ import annotations
 
+import shutil
 import threading
 import time
 from pathlib import Path
@@ -33,6 +34,7 @@ class VivoSesion:
         self.motor: MotorVivo | None = None
         self.logger: LoggerVivo | None = None
         self.ruta_csv: str | None = None
+        self.ruta_raw: str | None = None
         self.fuente_nombre: str | None = None
         self.archivo: str | None = None
         self.iniciada_en: float | None = None
@@ -117,8 +119,21 @@ class VivoSesion:
                     self.fuente.join(timeout=2.0)
             except Exception:  # noqa: BLE001
                 pass
+        self.ruta_raw: str | None = None
         if self.logger is not None:
+            ruta_vivo = self.logger.ruta
             self.logger.cerrar()
+            # Auto-copia a data/raw/ para que aparezca en la pestaña Sesiones
+            # y se pueda revisar sin depender de la pestaña En vivo.
+            if ruta_vivo and ruta_vivo.is_file():
+                try:
+                    dir_raw = self.cache.dir_raw
+                    dir_raw.mkdir(parents=True, exist_ok=True)
+                    destino = dir_raw / f"vivo_{ruta_vivo.name}"
+                    shutil.copy2(ruta_vivo, destino)
+                    self.ruta_raw = str(destino)
+                except OSError as exc:  # noqa: BLE001
+                    self.error = f"captura guardada en vivo, pero no se pudo copiar a data/raw/: {exc}"
         self.fuente = None
         self.logger = None
         self.iniciada_en = None
@@ -162,6 +177,7 @@ class VivoSesion:
             self.error = errores[-1]
         estado["error"] = self.error
         estado["ruta_csv"] = self.ruta_csv
+        estado["ruta_raw"] = self.ruta_raw
         ruta = Path(self.ruta_csv) if self.ruta_csv else None
         estado["tamano_kb"] = (
             round(ruta.stat().st_size / 1024.0, 1)

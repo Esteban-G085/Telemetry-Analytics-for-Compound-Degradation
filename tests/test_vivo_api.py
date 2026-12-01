@@ -77,6 +77,43 @@ def test_detener_cierra_el_csv(cliente_vivo):
     assert (dir_vivo / registrado).exists()
 
 
+def test_detener_copia_captura_a_data_raw(tmp_path, tmp_path_factory):
+    """Al detener una captura viva, el CSV se copia a data/raw/ para que
+    aparezca en la pestaña Sesiones y se pueda cargar luego en Prediccion."""
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+
+    from telemetria.adquisicion import generador
+    from telemetria.api.app import crear_app
+    from telemetria.pipeline.config import cargar_config
+
+    cfg = cargar_config(overrides={"fs": 100.0, "sim": {"vueltas": 6, "fs_original": 200.0, "jitter_s": 0.0005}})
+    dir_raw = tmp_path_factory.mktemp("raw_vivo")
+    df, verdad = generador.generar_dataframe(cfg, semilla=7)
+    df.to_csv(dir_raw / "demo.csv", index=False)
+    verdad.to_csv(dir_raw / "demo_verdad.csv", index=False)
+
+    dir_vivo = tmp_path / "vivo"
+    app = crear_app(dir_raw=dir_raw, dir_vivo=dir_vivo)
+    with TestClient(app) as c:
+        c.post("/api/vivo/iniciar", json={"fuente": "seco", "archivo": "demo.csv", "ritmo_hz": 0})
+        _esperar_muestras(c)
+        estado = c.post("/api/vivo/detener").json()
+        assert estado["activo"] is False
+        assert estado.get("ruta_raw") is not None, estado
+
+        # Debe existir una copia en data/raw/ con prefijo vivo_
+        copias = list(dir_raw.glob("vivo_*.csv"))
+        assert len(copias) == 1, copias
+        assert copias[0].stat().st_size > 0
+
+        # La pestaña Sesiones debe listarla (lista data/raw)
+        r = c.get("/api/sesiones/")
+        assert r.status_code == 200, r.text
+        nombres = {s["nombre"] for s in r.json()["sesiones"]}
+        assert any(n.startswith("vivo_") for n in nombres), nombres
+
+
 def test_cargar_captura_en_prediccion(cliente_vivo):
     """La captura guardada se procesa y queda activa sin copiarla a data/raw."""
     c, dir_vivo = cliente_vivo
